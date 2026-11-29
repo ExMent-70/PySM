@@ -32,7 +32,8 @@ from ..._common.storage import load_document, save_document
 from ..._common.signatures import file_signature
 from ..._common.ui_widgets import CsvMappingDialog, SelectedNumbersDialog
 from .analysis_validation import SelectionAnalysis
-from pysm_lib import theme_api
+from .shoot_order import resolve_shoot_order
+from pysm_lib import pysm_context, theme_api
 
 
 class WarningNumberDelegate(QStyledItemDelegate):
@@ -64,6 +65,9 @@ class ImportWindow(ImportReportMixin, WindowBase):
         super().__init__()
         self.config = config
         self.roster = load_roster(Path(config.student_list_file))
+        self.shoot_orders, self.shoot_order_error = resolve_shoot_order(
+            self.roster, config.photo_session, pysm_context,
+        )
         self.selection_path = Path(config.analysis_dir) / "photo_selection.json"
         self._selection_signature = file_signature(self.selection_path)
         self.document = load_document(self.selection_path, self.roster, config.session_name, config.photo_session)

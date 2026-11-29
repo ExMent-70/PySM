@@ -50,6 +50,7 @@ from photo_selection2._common.storage import load_document, save_document
 from photo_selection2._common.signatures import file_signature
 from photo_selection2._common.student_location_table import PHOTOS_ROLE, StudentLocationTable
 from photo_selection2.selection_import._lib.app import ImportWindow
+from photo_selection2.selection_import._lib import app as import_app
 from photo_selection2.selection_import._lib.analysis_validation import SelectionAnalysis
 from photo_selection2.selection_copy._lib import runner as copy_runner
 from photo_selection2.selection_assignments._lib.app import AssignmentsWindow
@@ -167,6 +168,82 @@ class StageTests(unittest.TestCase):
             self.wait(lambda: window._worker is None)
             self.assertIsNotNone(window.state.build_result, self.messages)
         return window
+
+    def test_import_displays_current_session_shoot_order_from_context(self):
+        before_list = self.list_file.read_bytes()
+        before_selection = self.selection.read_bytes()
+
+        class Context:
+            is_managed = True
+            def get_structured(self, key, default=None):
+                values = {
+                    "wf_student_ids_order.SCHOOL_ids_order": ["A7K3-S002", "A7K3-S001"],
+                    "wf_student_ids_order.STUDIO_ids_order": ["A7K3-S001"],
+                }
+                return values.get(key, default)
+
+        with patch.object(import_app, "pysm_context", Context()):
+            window = self.open_window(ImportWindow)
+        window._show_student_report(0)
+        self.assertRegex(window.import_result.toPlainText(), r"Порядок съёмки\s+2")
+        window._show_student_report(1)
+        self.assertRegex(window.import_result.toPlainText(), r"Порядок съёмки\s+1")
+        self.assertEqual(self.list_file.read_bytes(), before_list)
+        self.assertEqual(self.selection.read_bytes(), before_selection)
+
+    def test_import_partial_order_and_invalid_context_are_nonblocking(self):
+        class Context:
+            is_managed = True
+            def __init__(self, value):
+                self.value = value
+            def get_structured(self, key, default=None):
+                return self.value
+
+        with patch.object(import_app, "pysm_context", Context(["A7K3-S002"])):
+            window = self.open_window(ImportWindow)
+        window._show_student_report(0)
+        self.assertRegex(window.import_result.toPlainText(), r"Порядок съёмки\s+—")
+        window._show_student_report(1)
+        self.assertRegex(window.import_result.toPlainText(), r"Порядок съёмки\s+1")
+
+        with patch.object(import_app, "pysm_context", Context(["A7K3-S999"])):
+            invalid_window = self.open_window(ImportWindow)
+        invalid_window._show_student_report(0)
+        self.assertIn("Порядок съёмки недоступен", invalid_window.import_result.toPlainText())
+        self.assertIn("A7K3-S999", invalid_window.import_result.toPlainText())
+        self.assertEqual(invalid_window.table.rowCount(), 2)
+
+    def test_import_uses_explicit_photo_session_not_other_context_section(self):
+        class Context:
+            is_managed = True
+            def get_structured(self, key, default=None):
+                values = {
+                    "wf_student_ids_order.SCHOOL_ids_order": ["A7K3-S002", "A7K3-S001"],
+                    "wf_student_ids_order.STUDIO_ids_order": ["A7K3-S001"],
+                }
+                return values.get(key, default)
+
+        studio = self.root / "Analysis_STUDIO"
+        studio.mkdir()
+        with patch.object(import_app, "pysm_context", Context()):
+            window = self.open_window(ImportWindow, self.config(photo_session="STUDIO", analysis_dir=str(studio)))
+        window._show_student_report(0)
+        self.assertRegex(window.import_result.toPlainText(), r"Порядок съёмки\s+1")
+        window._show_student_report(1)
+        self.assertRegex(window.import_result.toPlainText(), r"Порядок съёмки\s+—")
+
+    def test_import_missing_session_uses_alphabetical_numbers(self):
+        class Context:
+            is_managed = True
+            def get_structured(self, key, default=None):
+                return default
+
+        with patch.object(import_app, "pysm_context", Context()):
+            window = self.open_window(ImportWindow)
+        window._show_student_report(0)
+        self.assertRegex(window.import_result.toPlainText(), r"Порядок съёмки\s+1")
+        window._show_student_report(1)
+        self.assertRegex(window.import_result.toPlainText(), r"Порядок съёмки\s+2")
 
     def click(self, window, title):
         button = next(b for b in window.findChildren(QPushButton) if b.text() == title)

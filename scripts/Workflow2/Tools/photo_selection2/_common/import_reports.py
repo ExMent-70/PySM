@@ -41,8 +41,10 @@ class ImportReportMixin:
             "info": "Дополнительная информация",
         }
         hidden_fields = {"color1", "color1_fg", "color2", "color2_fg"}
+        display_data = dict(student.raw_data)
+        display_data["shoot_order"] = self.shoot_orders.get(student.student_id)
         visible_fields = (
-            (key, value) for key, value in student.raw_data.items()
+            (key, value) for key, value in display_data.items()
             if key not in hidden_fields
         )
         for index, (key, value) in enumerate(visible_fields):
@@ -76,6 +78,8 @@ class ImportReportMixin:
                 "</tr>"
             )
         builder.parts.append("</table>")
+        if self.shoot_order_error:
+            builder.parts.append(f"<p>{escape(self.shoot_order_error)}</p>")
 
         numbers = selection.selected_numbers if selection else []
         badge_color = builder.theme.ok if numbers else builder.theme.text_sub
