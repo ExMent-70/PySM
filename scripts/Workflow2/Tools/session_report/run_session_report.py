@@ -42,7 +42,7 @@ def get_config() -> argparse.Namespace:
     parser.add_argument(
         "--template",
         dest="report_template",
-        choices=("standard", "dashboard", "workflow"),
+        choices=("standard", "dashboard", "workflow", "table"),
         default="standard",
     )
     parser.add_argument(

@@ -69,6 +69,7 @@ class ImportWindow(ImportReportMixin, WindowBase):
         self.document = load_document(self.selection_path, self.roster, config.session_name, config.photo_session)
         self._saved_state = copy.deepcopy(self.document.to_dict())
         self._final_log_emitted = False
+        self._discarded_changes = False
         self.user_message_html = str(config.message or "")
         self.setWindowTitle(config.title)
         self.resize(1280, 780)
@@ -136,33 +137,64 @@ class ImportWindow(ImportReportMixin, WindowBase):
             QMessageBox.critical(self, "Ошибка сохранения", str(exc))
             return False
 
-    def _selection_changed(self):
-        self._save_document(show_message=False)
-
-    def _completion_log_html(self):
-        """Return the resource report for WindowBase to emit exactly once."""
+    def _completion_log_html(self) -> str:
+        """Report the file that remains on disk, never the unsaved editor draft."""
         from html import escape
-        saved = self.document.to_dict() == self._saved_state and self.selection_path.is_file()
-        if not saved:
-            return "<p>Выбор не сохранён: " + escape(str(self.selection_path)) + "</p>"
+        notice = (
+            "<p>Изменения отменены. Файл выбора не перезаписан.</p>"
+            if self._discarded_changes else ""
+        )
+        if not self.selection_path.is_file():
+            return notice + "<p>Сохранённого выбора нет: " + escape(str(self.selection_path)) + "</p>"
+        try:
+            saved_document = load_document(
+                self.selection_path, self.roster,
+                self.config.session_name, self.config.photo_session,
+            )
+        except (OSError, ValueError) as exc:
+            return notice + "<p>Не удалось проверить сохранённый выбор: " + escape(str(exc)) + "</p>"
+        analysis = SelectionAnalysis(Path(self.config.analysis_dir) / "info_faces.json")
+        summary = self._validation_summary_html(saved_document, analysis)
         tv_builder = StandardTreeBuilder(icon_size=28)
         root_node = ResourceNode(
             "Рабочая<br>папка", self.selection_path.parent, "folder", "Результаты анализа"
         )
         root_node.children.append(ResourceNode("photo_selection.json", self.selection_path, "code"))
         tv_builder.add_section("", [root_node])
-        return tv_builder.get_html()
+        return notice + summary + tv_builder.get_html()
+
+    def _confirm_close(self) -> int:
+        """Use Russian labels regardless of the installed Qt translations."""
+        dialog = QMessageBox(
+            QMessageBox.Icon.Question, "Несохранённые изменения",
+            "Сохранить изменения перед закрытием?", parent=self,
+        )
+        dialog.setStandardButtons(
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel
+        )
+        for button, text in (
+            (QMessageBox.StandardButton.Save, "Сохранить"),
+            (QMessageBox.StandardButton.Discard, "Не сохранять"),
+            (QMessageBox.StandardButton.Cancel, "Отмена"),
+        ):
+            dialog.button(button).setText(text)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.setEscapeButton(QMessageBox.StandardButton.Cancel)
+        return dialog.exec()
 
     def closeEvent(self, event):
-        if self.document.to_dict() != self._saved_state:
-            answer = QMessageBox.question(self, "Несохранённые изменения", "Сохранить изменения перед закрытием?",
-                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
+        """Resolve the draft before emitting a single report of the saved file."""
+        # A new document needs a save decision even before any numbers are entered.
+        if self._selection_signature is None or self.document.to_dict() != self._saved_state:
+            answer = self._confirm_close()
             if answer == QMessageBox.StandardButton.Cancel:
                 event.ignore()
                 return
             if answer == QMessageBox.StandardButton.Save and not self._save_document(show_message=False):
                 event.ignore()
                 return
+            self._discarded_changes = answer == QMessageBox.StandardButton.Discard
         self._emit_final_log_once()
         self._save_window_state()
         event.accept()
@@ -240,7 +272,7 @@ class ImportWindow(ImportReportMixin, WindowBase):
         self.edit_selected_numbers(row)
 
     def edit_selected_numbers(self, row: int | None = None):
-        """Validate manual input, confirm removals and persist the new selection."""
+        """Validate manual input and update the draft without writing the file."""
         if row is None or isinstance(row, bool):
             row = self.table.currentRow()
         if row is None or row < 0:
@@ -283,11 +315,10 @@ class ImportWindow(ImportReportMixin, WindowBase):
         self.document.apply(
             student.student_id, numbers, source="manual", responded=responded
         )
-        self._selection_changed()
         self._refresh_table()
 
     def clear_selected(self):
-        """Remove selected students' saved choices after explicit confirmation."""
+        """Remove choices from the draft after confirmation; saving is separate."""
         rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
         if not rows and self.table.currentRow() >= 0:
             rows = [self.table.currentRow()]
@@ -297,14 +328,14 @@ class ImportWindow(ImportReportMixin, WindowBase):
         ]
         if not affected:
             QMessageBox.information(
-                self, "Очистка", "Выберите ученика с сохранённым выбором."
+                self, "Очистка", "Выберите ученика с выбранными номерами."
             )
             return
         names = [self.roster.students[row].display_name for row in affected]
         answer = QMessageBox.question(
             self,
             "Очистить выбор",
-            "Будет полностью удалён сохранённый выбор:\n\n"
+            "Будет очищен выбор в текущем окне:\n\n"
             + "\n".join(names[:15])
             + (f"\n… и ещё {len(names) - 15}" if len(names) > 15 else "")
             + "\n\nПродолжить?",
@@ -316,7 +347,6 @@ class ImportWindow(ImportReportMixin, WindowBase):
         for row in affected:
             student_id = self.roster.students[row].student_id
             self.document.students.pop(student_id, None)
-        self._selection_changed()
         self._refresh_table()
 
     def _apply_entries(self, entries: list[ImportEntry], source: str, unresolved=None):
@@ -373,7 +403,6 @@ class ImportWindow(ImportReportMixin, WindowBase):
                 mode=mode,
                 responded=entry.responded,
             )
-        self._selection_changed()
         self._refresh_table()
         mode_label = "замена" if mode == "replace" else "добавление"
         self._show_import_result(

@@ -292,6 +292,8 @@ def _render_general(builder: _WorkflowBuilder, snapshot: ProjectResourceSnapshot
 def _render_photo_session(
     builder: _WorkflowBuilder,
     session: ProcessingSessionSnapshot,
+    *,
+    include_missing_errors: bool = False,
 ) -> None:
     builder.subheader(
         f"Фотосессия {session.name}",
@@ -376,12 +378,13 @@ def _render_photo_session(
         resource_icon="FILE_CODE",
         warning=session.cluster_matches and not session.matches_exists,
     )
-    if session.errors_exists:
+    if session.errors_exists or include_missing_errors:
         builder.stage(
-            "Файл контроля ошибок идентификации подготовлен.",
-            True,
+            "Файл контроля ошибок идентификации подготовлен." if session.errors_exists
+            else "Файл контроля ошибок идентификации не подготовлен.",
+            session.errors_exists,
             path=session.errors_path,
-            path_exists=True,
+            path_exists=session.errors_exists,
             resource_caption="Ошибки идентификации",
             resource_icon="FILE_CODE",
         )

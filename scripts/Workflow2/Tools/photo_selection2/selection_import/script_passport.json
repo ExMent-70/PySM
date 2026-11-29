@@ -1,8 +1,8 @@
 {
-  "description": "Импорт и ручное редактирование выбора учеников. Сохраняет только photo_selection.json.",
+  "description": "Импорт и ручное редактирование выбора учеников. Сохраняет только photo_selection.json по решению пользователя; новый список требует подтверждения при закрытии даже без выбранных номеров.",
   "category": "Редакторы",
   "author": "Андрей Пугачев | t.me/pugachev_fotodeti03",
-  "version": "2.2026.11.13",
+  "version": "2.2026.11.28",
   "command_line_args_meta": {
     "student_list_file": {
       "type": "file_path",

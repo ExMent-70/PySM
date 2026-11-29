@@ -187,6 +187,32 @@ def _album_photo_folders(
     return tuple(snapshots)
 
 
+def _album_root_assets(
+    session_path: Path, warnings: list[str],
+) -> AlbumPhotoFolderSnapshot | None:
+    """Count root PSD/JPG and XMP in the root and its XMP folder."""
+    if not _safe_is_dir(session_path, warnings):
+        return None
+    counts = {"psd": 0, "jpg": 0, "xmp": 0}
+    for item in _safe_children(session_path, warnings):
+        if item.name.casefold() == "xmp" and _safe_is_dir(item, warnings):
+            counts["xmp"] += _count_files(item, {".xmp"}, warnings)
+            continue
+        if not _safe_is_file(item, warnings):
+            continue
+        suffix = item.suffix.casefold()
+        if suffix == ".psd":
+            counts["psd"] += 1
+        elif suffix in JPG_SUFFIXES:
+            counts["jpg"] += 1
+        elif suffix == ".xmp":
+            counts["xmp"] += 1
+    return AlbumPhotoFolderSnapshot(
+        name=session_path.name, path=session_path,
+        psd_count=counts["psd"], jpg_count=counts["jpg"], xmp_count=counts["xmp"],
+    )
+
+
 def _processing_snapshots(
     context: ProjectReportContext,
     options: ProjectReportOptions,
@@ -286,6 +312,10 @@ def _processing_snapshots(
                     _album_photo_folders(album_session_path, warnings)
                     if album_session_path is not None
                     else ()
+                ),
+                album_root_assets=(
+                    _album_root_assets(album_session_path, warnings)
+                    if album_session_path is not None else None
                 ),
             )
         )

@@ -3,6 +3,7 @@
 # 1. БЛОК: Импорты
 # ==============================================================================
 import argparse
+import re
 import sys
 from argparse import Namespace
 
@@ -77,6 +78,12 @@ def main():
     if not config.br_source_dir:
         tqdm.write("ERROR: Source directory (--br_source_dir) must be specified.")
         sys.exit(1)
+
+    for param_name in ("br_template", "br_prefix", "br_suffix"):
+        value = getattr(config, param_name)
+        if value and re.search(r"\{[^{}]+\}", value):
+            tqdm.write(f"ERROR: Unresolved context template in {param_name}: {value}")
+            sys.exit(1)
 
     if config.br_start_index < 0:
         tqdm.write("ERROR: br_start_index must be greater than or equal to 0.")

@@ -1,0 +1,47 @@
+{
+  "description": "Объединяет исходные файлы и результаты анализа двух фотосъёмок внутри одной сессии Capture One. По умолчанию выполняется только проверка.",
+  "category": "Workflow2 / Инструменты",
+  "author": "PySM",
+  "version": "v2.2026.11.29",
+  "command_line_args_meta": {
+    "session_dir": {
+      "type": "dir_path",
+      "description": "Папка сессии Capture One.",
+      "required": true,
+      "default": "{wf_session_path}/{wf_session_name}"
+    },
+    "base_photo_session": {
+      "type": "string",
+      "description": "Имя базовой фотосъёмки.",
+      "required": true,
+      "default": "{wf_photo_session}"
+    },
+    "source_photo_session": {
+      "type": "string",
+      "description": "Имя добавляемой фотосъёмки.",
+      "required": true
+    },
+    "source_action": {
+      "type": "choice",
+      "description": "Сохранить источник или после проверки отправить его в Корзину Windows.",
+      "required": false,
+      "default": "keep",
+      "choices": [
+        "keep",
+        "delete"
+      ]
+    },
+    "apply": {
+      "type": "bool",
+      "description": "Выполнить объединение. Если выключено, выполняется только проверка.",
+      "required": false,
+      "default": false
+    },
+    "recover": {
+      "type": "bool",
+      "description": "Откатить незавершённые операции либо последнее завершённое объединение базовой съёмки. Изменения файлов после объединения будут потеряны.",
+      "required": false,
+      "default": false
+    }
+  }
+}

@@ -10,7 +10,7 @@ class ImportReportMixin:
     """Render roster and import diagnostics without scanning photographs."""
 
     def _show_student_report(self, row: int) -> None:
-        """Render the complete *.list record and current photo selection."""
+        """Render roster details without design colors and the current selection."""
         student = self.roster.students[row]
         selection = self.document.students.get(student.student_id)
         builder = DashboardBuilder(icon_size=18)
@@ -35,17 +35,39 @@ class ImportReportMixin:
             "rank": "Роль",
             "shoot_order": "Порядок съёмки",
             "alpha_order": "Алфавитный порядок",
-            "color1": "Основной цвет",
-            "color1_fg": "Текст основного цвета",
-            "color2": "Дополнительный цвет",
-            "color2_fg": "Текст дополнительного цвета",
             "service_type": "Услуга",
             "service_cost": "Стоимость услуги",
             "extra_services": "Дополнительные услуги",
             "info": "Дополнительная информация",
         }
-        for index, (key, value) in enumerate(student.raw_data.items()):
+        hidden_fields = {"color1", "color1_fg", "color2", "color2_fg"}
+        visible_fields = (
+            (key, value) for key, value in student.raw_data.items()
+            if key not in hidden_fields
+        )
+        for index, (key, value) in enumerate(visible_fields):
             background = builder.theme.bg_base if index % 2 == 0 else builder.theme.bg_alt
+            if key == "info" and isinstance(value, dict) and value:
+                builder.parts.append(
+                    f"<tr style='background-color:{background}'>"
+                    f"<td colspan='2' style='padding:4px 7px'><b>"
+                    f"{escape(labels[key])}</b></td></tr>"
+                )
+                for info_key, info_value in value.items():
+                    value_html = self._student_value_html(str(info_key), info_value)
+                    value_html = (
+                        value_html.replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                        .replace("\n", "<br>")
+                    )
+                    builder.parts.append(
+                        f"<tr style='background-color:{background}'>"
+                        f"<td valign='top' style='width:38%; padding:4px 7px'><b>"
+                        f"{escape(str(info_key))}:</b></td>"
+                        f"<td valign='top' style='padding:4px 7px'>{value_html}</td>"
+                        "</tr>"
+                    )
+                continue
             builder.parts.append(
                 f"<tr style='background-color:{background}'>"
                 f"<td style='width:38%; padding:4px 7px'><b>"
@@ -85,6 +107,7 @@ class ImportReportMixin:
         warnings = self.selection_analysis.warnings(student.student_id, numbers, f"{student.surname} {student.name}")
         if self.selection_analysis.error or warnings:
             builder.add_header_boxed("ПРОВЕРКА ВЫБРАННЫХ НОМЕРОВ")
+            builder.parts.append(self._portrait_hint_html(student.student_id, numbers))
             messages = [self.selection_analysis.error] if self.selection_analysis.error else warnings
             color = self._theme_text_color("icon_danger", "#c62828")
             builder.parts.append("<ul>" + "".join(f"<li><span style='color:{color}'>{escape(message)}</span></li>" for message in messages) + "</ul>")
@@ -92,6 +115,47 @@ class ImportReportMixin:
             ResourceNode("Файл списка учеников", self.roster.path, "file")
         ])
         self.import_result.setHtml(self._message_header_html() + builder.get_html())
+
+    def _portrait_hint_html(self, student_id: str, numbers, analysis=None) -> str:
+        """Place the analysis-based portrait range before diagnostic details."""
+        analysis = self.selection_analysis if analysis is None else analysis
+        hint = analysis.portrait_hint(student_id, numbers)
+        return f"<p>{escape(hint)}</p>" if hint else ""
+
+    def _validation_summary_html(self, document, analysis) -> str:
+        """Report an explicit saved document, independently of the editor draft."""
+        builder = DashboardBuilder(icon_size=18)
+        builder.add_header_boxed("СВОДНАЯ ПРОВЕРКА ВЫБРАННЫХ НОМЕРОВ")
+        if analysis.error:
+            builder.parts.append(f"<p>{escape(analysis.error)}</p>")
+            return builder.get_html()
+        details = []
+        for student in self.roster.students:
+            selection = document.students.get(student.student_id)
+            numbers = selection.selected_numbers if selection else []
+            warnings = analysis.warnings(
+                student.student_id, numbers, f"{student.surname} {student.name}"
+            )
+            if warnings:
+                details.append((student, numbers, warnings))
+        if not details:
+            builder.parts.append("<p>Замечаний по выбранным номерам нет.</p>")
+            return builder.get_html()
+        count = sum(len(warnings) for _, _, warnings in details)
+        builder.parts.append(
+            f"<p>Учеников с замечаниями: <b>{len(details)}</b>. Ошибок: <b>{count}</b>.</p>"
+        )
+        color = self._theme_text_color("icon_danger", "#c62828")
+        for student, numbers, warnings in details:
+            builder.parts.append(
+                f"<p><b>{escape(student.display_name)} ({escape(student.student_id)})</b></p>"
+            )
+            builder.parts.append(self._portrait_hint_html(student.student_id, numbers, analysis))
+            builder.parts.append("<ul>" + "".join(
+                f"<li><span style='color:{color}'>{escape(message)}</span></li>"
+                for message in warnings
+            ) + "</ul>")
+        return builder.get_html()
 
     def _student_value_html(self, key: str, value) -> str:
         """Format arbitrary list fields without losing nested information."""
@@ -219,7 +283,8 @@ class ImportReportMixin:
                 for entry, warnings in details:
                     name = self.roster.by_id[entry.student_id].display_name
                     color = self._theme_text_color("icon_danger", "#c62828")
-                    parts.append("<li><b>" + escape(name) + "</b><ul>"
+                    parts.append("<li><b>" + escape(name) + "</b>"
+                                 + self._portrait_hint_html(entry.student_id, entry.selected_numbers) + "<ul>"
                                  + "".join(f"<li><span style='color:{color}'>" + escape(message) + "</span></li>" for message in warnings)
                                  + "</ul></li>")
                 parts.append("</ul>")

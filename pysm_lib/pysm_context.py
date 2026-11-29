@@ -716,7 +716,8 @@ class PySMContext:
         max_depth = 10  # Защита от бесконечной рекурсии
 
         for _ in range(max_depth):
-            placeholders = re.findall(r"{([^}]+)}", resolved_string)
+            # Resolve innermost placeholders first, e.g. {a.{b}.c}.
+            placeholders = re.findall(r"{([^{}]+)}", resolved_string)
             if not placeholders:
                 break
 

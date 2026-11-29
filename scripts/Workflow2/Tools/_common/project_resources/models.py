@@ -50,7 +50,7 @@ class ProjectReportOptions:
     icon_size_dashboard: int = 48
 
     def __post_init__(self) -> None:
-        if self.template not in {"standard", "dashboard", "workflow"}:
+        if self.template not in {"standard", "dashboard", "workflow", "table"}:
             raise ProjectResourceError(
                 f"Неизвестный шаблон отчёта: {self.template}."
             )
@@ -126,6 +126,7 @@ class ProcessingSessionSnapshot:
     album_session_path: Path | None
     album_session_exists: bool
     album_photo_folders: tuple[AlbumPhotoFolderSnapshot, ...] = ()
+    album_root_assets: AlbumPhotoFolderSnapshot | None = None
 
 
 @dataclass(frozen=True)

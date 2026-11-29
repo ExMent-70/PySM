@@ -50,6 +50,7 @@ from photo_selection2._common.storage import load_document, save_document
 from photo_selection2._common.signatures import file_signature
 from photo_selection2._common.student_location_table import PHOTOS_ROLE, StudentLocationTable
 from photo_selection2.selection_import._lib.app import ImportWindow
+from photo_selection2.selection_import._lib.analysis_validation import SelectionAnalysis
 from photo_selection2.selection_copy._lib import runner as copy_runner
 from photo_selection2.selection_assignments._lib.app import AssignmentsWindow
 
@@ -103,7 +104,8 @@ class StageTests(unittest.TestCase):
         write_json(self.analysis / "info_faces.json", self.info)
         self.stack = ExitStack()
         self.stack.enter_context(patch.object(window_base, "IS_MANAGED_RUN", False))
-        self.stack.enter_context(patch.object(window_base, "pysm_context", None))
+        self.log_context = self.stack.enter_context(patch.object(window_base, "pysm_context"))
+        self.validation_logs = self.log_context.log_html
         self.messages = []
         for name in ("information", "warning", "critical"):
             self.stack.enter_context(patch.object(QMessageBox, name, side_effect=lambda *args: self.messages.append(args[2])))
@@ -115,7 +117,8 @@ class StageTests(unittest.TestCase):
         for window in self.windows:
             if hasattr(window, "_worker"):
                 self.wait(lambda: window._worker is None)
-            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard), \
+                 patch.object(ImportWindow, "_confirm_close", return_value=QMessageBox.StandardButton.Discard):
                 window.close()
             if hasattr(window, "_image_pipeline"):
                 self.wait(lambda: window._image_pipeline.is_closed)
@@ -391,16 +394,20 @@ class StageTests(unittest.TestCase):
 
             QTimer.singleShot(20, fill_dialog)
             self.click(window, "Изменить выбранные номера")
+            self.assertFalse(self.selection.exists(), "Editing must not create the selection file")
+            self.click(window, "Сохранить")
             self.assertEqual(json.loads(self.selection.read_text(encoding="utf-8"))["students"]["A7K3-S001"]["selected_numbers"], ["001234", "901256"])
             self.assertFalse(self.assignment.exists())
             self.assertIn("Инструкция оператора", window.import_result.toPlainText())
             self.assertNotIn("Инструкция оператора", window._completion_log_html())
 
     def test_import_clear_and_explicit_empty_answer(self):
+        before = self.selection.read_bytes()
         window = self.open_window(ImportWindow)
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             self.click(window, "Очистить")
-        self.assertNotIn("A7K3-S001", json.loads(self.selection.read_text())["students"])
+        self.assertNotIn("A7K3-S001", window.document.students)
+        self.assertEqual(self.selection.read_bytes(), before)
         self.assertIsNone(window.table.cellWidget(0, 4))
 
         def accept_empty_numbers():
@@ -412,6 +419,8 @@ class StageTests(unittest.TestCase):
         QTimer.singleShot(20, accept_empty_numbers)
         self.click(window, "Изменить выбранные номера")
         self.assertEqual(window.table.item(0, 4).toolTip(), "Данные введены вручную")
+        self.assertEqual(self.selection.read_bytes(), before)
+        self.click(window, "Сохранить")
         record = json.loads(self.selection.read_text())["students"]["A7K3-S001"]
         self.assertEqual(record["selected_numbers"], [])
         self.assertTrue(record["responded"])
@@ -443,6 +452,7 @@ class StageTests(unittest.TestCase):
         self.assertEqual(window.document.students["A7K3-S001"].selected_numbers, ["901256", "901270", "001234"])
 
     def test_import_warns_without_blocking_missing_or_unrecognized_numbers(self):
+        before = self.selection.read_bytes()
         self.info["IMG_901280.jpg"] = {"filename": "IMG_901280.jpg", "faces": []}
         self.info["IMG_901256_variant.jpg"] = {
             "filename": "IMG_901256_variant.jpg", "faces": [{"student_id": "A7K3-S002"}]}
@@ -452,6 +462,8 @@ class StageTests(unittest.TestCase):
                    ImportEntry("A7K3-S002", ("901256", "901270"))]
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             window._apply_entries(entries, "csv")
+        self.assertEqual(self.selection.read_bytes(), before)
+        self.click(window, "Сохранить")
         saved = json.loads(self.selection.read_text(encoding="utf-8"))["students"]
         self.assertEqual(saved["A7K3-S001"]["selected_numbers"], list(entries[0].selected_numbers))
         self.assertEqual(saved["A7K3-S002"]["selected_numbers"], list(entries[1].selected_numbers))
@@ -493,10 +505,113 @@ class StageTests(unittest.TestCase):
                 window = self.open_window(ImportWindow)
                 with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
                     window._apply_entries([ImportEntry("A7K3-S001", ("001234",))], "csv")
+                self.click(window, "Сохранить")
                 self.assertEqual(json.loads(self.selection.read_text())["students"]["A7K3-S001"]["selected_numbers"], ["001234"])
                 self.assertIn("Проверка по info_faces.json недоступна", window.import_result.toPlainText())
                 self.assertNotIn("номер отсутствует", window.import_result.toPlainText())
                 self.assertEqual(window.table.item(0, 2).toolTip(), "")
+
+    def test_import_portrait_bounds_use_only_own_portrait_records(self):
+        def record(number, location, *people):
+            return {"filename": f"IMG_{number}.jpg", "location_name": location,
+                    "faces": [{"student_id": sid} for sid in people]}
+        first, second = "A7K3-S001", "A7K3-S002"
+        info = {
+            "last": record("000080", "PORTRAIT_1", first),
+            "first": record("000020", "portrait", first),
+            "middle": record("000040", "portrait_0", first),
+            "group": record("999999", "group_photo_01", first),
+            "other": record("000001", "portrait", second),
+            "variant": record("000001", "group_photo_01", first),
+            "not_a_portrait": record("000002", "portrait_backup", first),
+            "wrong": record("900000", "portrait", second),
+        }
+        write_json(self.analysis / "info_faces.json", info)
+        analysis = SelectionAnalysis(self.analysis / "info_faces.json")
+        self.assertEqual(analysis.portrait_hint(first, ["900000"]),
+                         "Портретные фотографии ученика: с 000020 по 000080.")
+        self.assertEqual(analysis.portrait_hint(first, ["000001"]), "",
+                         "The existing union-of-variants validation must remain unchanged")
+        self.assertEqual(analysis.portrait_hint(first, ["888888"]), "")
+
+    def test_import_portrait_hint_precedes_error_in_student_and_import_reports(self):
+        self.info["IMG_901280.jpg"] = {"location_name": "portrait", "faces": []}
+        write_json(self.analysis / "info_faces.json", self.info)
+        window = self.open_window(ImportWindow)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            window._apply_entries([ImportEntry("A7K3-S001", ("901280",))], "csv")
+        hint = "Портретные фотографии ученика: с 901256 по 901256."
+        error = "901280: ученик Иванова Анна не найден на фотографии."
+        text = window.import_result.toPlainText()
+        self.assertLess(text.index(hint), text.index(error))
+        window.table.setCurrentCell(1, 1)
+        QTest.mouseClick(window.table.viewport(), Qt.MouseButton.LeftButton,
+                         pos=window.table.visualItemRect(window.table.item(0, 1)).center())
+        self.app.processEvents()
+        text = window.import_result.toPlainText()
+        self.assertLess(text.index("ПРОВЕРКА ВЫБРАННЫХ НОМЕРОВ"), text.index(hint))
+        self.assertLess(text.index(hint), text.index(error))
+        self.click(window, "Сохранить")
+        self.assertEqual(json.loads(self.selection.read_text())["students"]["A7K3-S001"]["selected_numbers"], ["901280"])
+
+    def test_import_summary_covers_all_students_and_does_not_repeat_on_navigation(self):
+        self.document.apply("A7K3-S001", ["888888"], source="manual")
+        self.document.apply("A7K3-S002", ["901256", "777777"], source="manual")
+        save_document(self.selection, self.document)
+        window = self.open_window(ImportWindow)
+        self.validation_logs.assert_not_called()
+        html = window._completion_log_html()
+        for value in ("Иванова Анна", "Петров Иван", "A7K3-S001", "A7K3-S002",
+                      "888888", "901256", "777777", "Ошибок: <b>3</b>",
+                      "Портретные фотографии ученика в info_faces.json не найдены."):
+            self.assertIn(value, html)
+        self.assertNotIn("Инструкция оператора", html)
+        for row in (1, 0, 1):
+            window.table.setCurrentCell(row, 1)
+            self.app.processEvents()
+        window._refresh_table()
+        self.validation_logs.assert_not_called()
+        window.document.students.clear()
+        window._refresh_table()
+        self.validation_logs.assert_not_called()
+        self.assertIn("Ошибок: <b>3</b>", window._completion_log_html())
+        self.click(window, "Сохранить")
+        self.validation_logs.assert_not_called()
+        self.assertTrue(window.close())
+        self.validation_logs.assert_called_once()
+        self.assertIn("Замечаний по выбранным номерам нет", self.validation_logs.call_args.args[0])
+
+    def test_import_summary_refreshes_portrait_range_when_analysis_changes(self):
+        self.document.apply("A7K3-S002", ["901256"], source="manual")
+        save_document(self.selection, self.document)
+        window = self.open_window(ImportWindow)
+        self.assertIn("Портретные фотографии ученика в info_faces.json не найдены", window._completion_log_html())
+        self.info["IMG_901280.jpg"] = {"location_name": "portrait", "faces": [{"student_id": "A7K3-S002"}]}
+        write_json(self.analysis / "info_faces.json", self.info)
+        window._refresh_table()
+        self.validation_logs.assert_not_called()
+        self.assertTrue(window.close())
+        self.validation_logs.assert_called_once()
+        self.assertIn("с 901280 по 901280", self.validation_logs.call_args.args[0])
+
+    def test_import_summary_escapes_html_and_reports_unavailable_analysis(self):
+        roster = json.loads(self.list_file.read_text(encoding="utf-8"))
+        roster["students"][0]["name"] = "Анна <А&Б>"
+        write_json(self.list_file, roster)
+        self.document.apply("A7K3-S001", ["888888"], source="manual")
+        save_document(self.selection, self.document)
+        window = self.open_window(ImportWindow)
+        html = window._completion_log_html()
+        self.assertIn("&lt;А&amp;Б&gt;", html)
+        self.assertNotIn("<А&Б>", html)
+        (self.analysis / "info_faces.json").write_text("{broken", encoding="utf-8")
+        window._refresh_table()
+        self.validation_logs.assert_not_called()
+        self.assertTrue(window.close())
+        html = self.validation_logs.call_args.args[0]
+        self.assertIn("Проверка по info_faces.json недоступна", html)
+        self.assertNotIn("номер отсутствует", html)
+        self.assertNotIn("Портретные фотографии", html)
 
     def test_ai_validation_and_empty_response(self):
         payload = {"matched": [{"student_id": "A7K3-S001", "source_person": "Анна", "selected_numbers": []}], "unresolved": []}
@@ -523,6 +638,189 @@ class StageTests(unittest.TestCase):
         self.assertFalse(second.save())
         self.assertEqual(self.selection.read_bytes(), before)
         self.assertIn("другим окном", self.messages[-1])
+
+    def test_import_close_dialog_save_discard_and_cancel(self):
+        """Exercise the real closing dialog after an import, including its default."""
+        for choice in (QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Discard,
+                       QMessageBox.StandardButton.Cancel):
+            with self.subTest(choice=choice):
+                self.validation_logs.reset_mock()
+                save_document(self.selection, self.document)
+                before = self.selection.read_bytes()
+                window = self.open_window(ImportWindow)
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                    window._apply_entries([ImportEntry("A7K3-S001", ("888888",))], "csv")
+                self.assertEqual(self.selection.read_bytes(), before)
+                self.assertIn("888888", window.import_result.toPlainText())
+                self.validation_logs.assert_not_called()
+                dialogs = []
+
+                def answer_close():
+                    dialog = self.app.activeModalWidget()
+                    self.assertIsInstance(dialog, QMessageBox)
+                    dialogs.append(dialog.text())
+                    self.assertEqual(dialog.button(QMessageBox.StandardButton.Save).text(), "Сохранить")
+                    self.assertEqual(dialog.button(QMessageBox.StandardButton.Discard).text(), "Не сохранять")
+                    self.assertEqual(dialog.button(QMessageBox.StandardButton.Cancel).text(), "Отмена")
+                    self.assertIs(dialog.defaultButton(), dialog.button(QMessageBox.StandardButton.Cancel))
+                    QTest.mouseClick(dialog.button(choice), Qt.MouseButton.LeftButton)
+
+                QTimer.singleShot(20, answer_close)
+                closed = window.close()
+                self.app.processEvents()
+                self.assertEqual(dialogs, ["Сохранить изменения перед закрытием?"])
+                if choice == QMessageBox.StandardButton.Save:
+                    self.assertTrue(closed)
+                    self.assertEqual(json.loads(self.selection.read_text())["students"]["A7K3-S001"]["selected_numbers"], ["888888"])
+                    self.validation_logs.assert_called_once()
+                    self.assertIn("888888", self.validation_logs.call_args.args[0])
+                else:
+                    self.assertEqual(self.selection.read_bytes(), before)
+                    self.assertEqual(closed, choice == QMessageBox.StandardButton.Discard)
+                    self.assertEqual(window.isVisible(), choice == QMessageBox.StandardButton.Cancel)
+                    if choice == QMessageBox.StandardButton.Cancel:
+                        self.validation_logs.assert_not_called()
+                    else:
+                        self.validation_logs.assert_called_once()
+                        html = self.validation_logs.call_args.args[0]
+                        self.assertIn("Изменения отменены", html)
+                        self.assertIn("Замечаний по выбранным номерам нет", html)
+                        self.assertNotIn("888888", html)
+                        self.assertNotIn("Выбор не сохранён", html)
+
+    def test_import_first_empty_selection_requires_save_decision(self):
+        """An untouched new selection must not bypass Save/Discard/Cancel."""
+        for choice in (QMessageBox.StandardButton.Discard, QMessageBox.StandardButton.Cancel,
+                       QMessageBox.StandardButton.Save):
+            with self.subTest(choice=choice):
+                self.selection.unlink(missing_ok=True)
+                self.validation_logs.reset_mock()
+                window = self.open_window(ImportWindow)
+                self.assertFalse(self.selection.exists())
+                self.assertEqual(window.document.students, {})
+                with patch.object(window, "_confirm_close", return_value=choice) as confirm:
+                    closed = window.close()
+                confirm.assert_called_once()
+                self.assertEqual(closed, choice != QMessageBox.StandardButton.Cancel)
+                if choice == QMessageBox.StandardButton.Save:
+                    saved = json.loads(self.selection.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["students"], {})
+                    self.assertEqual(saved["list_id"], self.roster.list_id)
+                    reopened = self.open_window(ImportWindow)
+                    with patch.object(reopened, "_confirm_close") as confirm_again:
+                        self.assertTrue(reopened.close())
+                    confirm_again.assert_not_called()
+                else:
+                    self.assertFalse(self.selection.exists())
+                    if choice == QMessageBox.StandardButton.Cancel:
+                        self.assertTrue(window.isVisible())
+                        self.validation_logs.assert_not_called()
+                    else:
+                        self.validation_logs.assert_called_once()
+                        self.assertIn("Сохранённого выбора нет", self.validation_logs.call_args.args[0])
+
+    def test_import_explicit_empty_save_closes_without_second_prompt(self):
+        """The Save button resolves the first-save decision for an empty choice."""
+        self.selection.unlink()
+        window = self.open_window(ImportWindow)
+        self.click(window, "Сохранить")
+        self.assertTrue(self.selection.is_file())
+        with patch.object(window, "_confirm_close") as confirm:
+            self.assertTrue(window.close())
+        confirm.assert_not_called()
+
+    def test_import_close_after_write_failure_preserves_file_and_window(self):
+        before = self.selection.read_bytes()
+        window = self.open_window(ImportWindow)
+        window.document.apply("A7K3-S001", ["901270"], source="manual")
+        with patch.object(window, "_confirm_close", return_value=QMessageBox.StandardButton.Save), \
+             patch("photo_selection2.selection_import._lib.app.save_document", side_effect=OSError("Нет доступа")):
+            self.assertFalse(window.close())
+        self.assertTrue(window.isVisible())
+        self.assertEqual(self.selection.read_bytes(), before)
+        self.assertIn("Нет доступа", self.messages[-1])
+        self.validation_logs.assert_not_called()
+
+    def test_import_manual_error_then_discard_never_logs_draft(self):
+        before = self.selection.read_bytes()
+        window = self.open_window(ImportWindow)
+
+        def edit_number():
+            dialog = self.app.activeModalWidget()
+            dialog.findChild(QPlainTextEdit).setPlainText("270001")
+            dialog.accept()
+
+        QTimer.singleShot(20, edit_number)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            self.click(window, "Изменить выбранные номера")
+        self.assertIn("270001: номер отсутствует", window.import_result.toPlainText())
+        self.validation_logs.assert_not_called()
+
+        def discard():
+            dialog = self.app.activeModalWidget()
+            QTest.mouseClick(dialog.button(QMessageBox.StandardButton.Discard), Qt.MouseButton.LeftButton)
+
+        QTimer.singleShot(20, discard)
+        self.assertTrue(window.close())
+        self.validation_logs.assert_called_once()
+        html = self.validation_logs.call_args.args[0]
+        self.assertIn("Файл выбора не перезаписан", html)
+        self.assertIn("Замечаний по выбранным номерам нет", html)
+        self.assertNotIn("270001", html)
+        self.assertEqual(self.selection.read_bytes(), before)
+
+    def test_import_discard_reports_last_explicit_save_not_later_draft(self):
+        window = self.open_window(ImportWindow)
+        window.document.apply("A7K3-S001", ["888888"], source="manual")
+        self.click(window, "Сохранить")
+        before = self.selection.read_bytes()
+        window.document.apply("A7K3-S001", ["777777"], source="manual")
+        window._refresh_table()
+        self.validation_logs.assert_not_called()
+        with patch.object(window, "_confirm_close", return_value=QMessageBox.StandardButton.Discard):
+            self.assertTrue(window.close())
+        self.validation_logs.assert_called_once()
+        html = self.validation_logs.call_args.args[0]
+        self.assertIn("888888", html)
+        self.assertNotIn("777777", html)
+        self.assertEqual(self.selection.read_bytes(), before)
+
+    def test_import_discard_without_saved_file_does_not_report_draft_errors(self):
+        self.selection.unlink()
+        window = self.open_window(ImportWindow)
+        window.document.apply("A7K3-S001", ["888888"], source="manual")
+        window._refresh_table()
+        with patch.object(window, "_confirm_close", return_value=QMessageBox.StandardButton.Discard):
+            self.assertTrue(window.close())
+        self.validation_logs.assert_called_once()
+        html = self.validation_logs.call_args.args[0]
+        self.assertIn("Сохранённого выбора нет", html)
+        self.assertNotIn("888888", html)
+        self.assertNotIn("СВОДНАЯ ПРОВЕРКА", html)
+        self.assertFalse(self.selection.exists())
+
+    def test_import_completion_reads_actual_file_after_external_change(self):
+        window = self.open_window(ImportWindow)
+        self.document.apply("A7K3-S002", ["777777"], source="manual")
+        save_document(self.selection, self.document)
+        self.assertTrue(window.close())
+        self.assertIn("777777", self.validation_logs.call_args.args[0])
+        self.assertIn("A7K3-S002", self.validation_logs.call_args.args[0])
+
+    def test_import_close_unchanged_saved_or_reverted_does_not_prompt(self):
+        for mode in ("unchanged", "saved", "reverted"):
+            with self.subTest(mode=mode):
+                save_document(self.selection, self.document)
+                window = self.open_window(ImportWindow)
+                if mode != "unchanged":
+                    window.document.apply("A7K3-S001", ["901270"], source="manual")
+                if mode == "saved":
+                    self.click(window, "Сохранить")
+                elif mode == "reverted":
+                    window.document.apply("A7K3-S001", ["901256"], source="manual")
+                with patch.object(window, "_confirm_close") as question:
+                    self.assertTrue(window.close())
+                question.assert_not_called()
 
     def test_copy_matches_original_with_raw_sidecars_and_photographer(self):
         for name in ["IMG_901256.CR3", "IMG_901256.xmp", "CaptureOne/Settings/IMG_901256.CR3.cos", "IMG_901256.jpg", "ph_IMG_901270.psd", "Masks/IMG_901256.png", "nested/Masks/IMG_901270.jpg"]:
@@ -770,6 +1068,7 @@ class StageTests(unittest.TestCase):
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             importer._apply_entries([ImportEntry("A7K3-S001", ("901256", "901270"))], "manual")
         self.assertEqual(importer.table.item(0, 2).text(), "901256, 901270")
+        self.click(importer, "Сохранить")
         self.click(plan, "Обновить список")
         self.assertFalse(plan._album_readiness(plan.state.build_result)["ready"])
         self.copy_now()
@@ -1197,7 +1496,7 @@ class StageTests(unittest.TestCase):
             window._emit_final_log_once()
             context.log_html.assert_called_once_with(html)
         window.document.apply("A7K3-S002", ["901270"], source="manual")
-        self.assertIn("Выбор не сохранён", window._completion_log_html())
+        self.assertEqual(html, window._completion_log_html(), "Draft changes must not affect the saved selection report")
 
     def test_copy_report_failure_does_not_fail_completed_move(self):
         source = self.file("IMG_901256.CR3")
