@@ -217,6 +217,11 @@ class ClassListEditor(QMainWindow):
         )
         self.delete_rows_action.triggered.connect(self._delete_selected_rows)
 
+        self.clear_shoot_order_action = QAction(
+            _pysm_icon("DELETE"), "Очистить порядок съёмки", self
+        )
+        self.clear_shoot_order_action.triggered.connect(self._clear_shoot_order)
+
         self.swap_names_action = QAction(
             _pysm_icon("REFRESH"), "Поменять Имя/Фамилию", self
         )
@@ -990,6 +995,16 @@ class ClassListEditor(QMainWindow):
             loaded_allocator = StudentIdAllocator(
                 metadata["list_id"], metadata["next_student_number"]
             )
+
+            if IS_MANAGED_RUN and pysm_context is not None and pysm_context.is_managed:
+                photo_session = str(pysm_context.get("wf_photo_session", "") or "").strip()
+                if photo_session:
+                    context_key = io_services.build_student_ids_order_context_key(photo_session)
+                    missing = object()
+                    order = pysm_context.get_structured(context_key, default=missing)
+                    if order is not missing and not isinstance(order, list):
+                        raise ValueError(f"{context_key} должен содержать массив student_id.")
+                    io_services.apply_student_ids_order(students, None if order is missing else order)
             
             self._is_loading = True
             self._set_class_name(metadata["class_name"])
@@ -1187,6 +1202,8 @@ class ClassListEditor(QMainWindow):
         menu = QMenu()
         self.add_row_action.setText("Добавить строку\tCtrl+N")
         menu.addAction(self.add_row_action)
+        self.clear_shoot_order_action.setEnabled(self.table_model.rowCount() > 0)
+        menu.addAction(self.clear_shoot_order_action)
         
         if self.processed_table.selectionModel().hasSelection():
             menu.addSeparator()
@@ -1200,6 +1217,13 @@ class ClassListEditor(QMainWindow):
             menu.addAction(self.delete_rows_action)
             
         menu.exec(self.processed_table.viewport().mapToGlobal(pos))
+
+    def _clear_shoot_order(self) -> None:
+        """Очищает порядок съёмки всей таблицы после завершения ввода."""
+        if not self._finish_table_editing():
+            return
+        if self.table_model.clear_shoot_order():
+            self.statusBar().showMessage("Порядок съёмки очищен", 5000)
 
     def _handle_row_focus_request_async(self, row: int, col: int) -> None:
         QTimer.singleShot(0, lambda: self._handle_row_focus_request(row, col))

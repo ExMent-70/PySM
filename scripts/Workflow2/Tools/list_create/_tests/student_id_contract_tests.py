@@ -171,6 +171,22 @@ class SessionIoTests(unittest.TestCase):
             io_services.build_student_ids_order_context_key("Main"),
         )
 
+    def test_context_order_overwrites_file_order_only_for_selected_students(self) -> None:
+        students = [*self.students, Student(student_id="A7K3-S003", surname="Сидоров", name="Сидор", shoot_order=3)]
+        io_services.apply_student_ids_order(students, ["A7K3-S003", "A7K3-S001"])
+        self.assertEqual([2, None, 1], [student.shoot_order for student in students])
+
+    def test_missing_context_order_uses_alphabetical_student_numbers(self) -> None:
+        students = [self.students[1], self.students[0]]
+        io_services.apply_student_ids_order(students, None)
+        self.assertEqual([2, 1], [student.shoot_order for student in students])
+
+    def test_invalid_context_does_not_modify_shoot_order(self) -> None:
+        for invalid in (["A7K3-S001", "A7K3-S001"], ["A7K3-S999"], "not a list"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                io_services.apply_student_ids_order(self.students, invalid)
+            self.assertEqual([2, 1], [student.shoot_order for student in self.students])
+
     def test_context_writer_uses_structured_path_and_commits(self) -> None:
         class FakeContext:
             def __init__(self) -> None:

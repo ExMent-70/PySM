@@ -517,6 +517,33 @@ def build_student_ids_order_context_key(photo_session: Any) -> str:
     return f"wf_student_ids_order.{normalized}_ids_order"
 
 
+def apply_student_ids_order(
+    students: List[Student], order: Optional[List[str]],
+) -> None:
+    """Применяет порядок фотосъёмки; отсутствие раздела означает порядок № п/п."""
+    if order is None:
+        ordered_students = sorted(students, key=lambda student: (
+            student.surname.lower(), student.name.lower(),
+        ))
+        positions = {student.student_id: index for index, student in enumerate(ordered_students, 1)}
+    else:
+        if not isinstance(order, list):
+            raise ValueError("Порядок съёмки в контексте должен быть массивом student_id.")
+        known_ids = {student.student_id for student in students}
+        positions = {}
+        for index, value in enumerate(order, 1):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Некорректный student_id в порядке съёмки: позиция {index}.")
+            student_id = value.strip().upper()
+            if student_id not in known_ids:
+                raise ValueError(f"В порядке съёмки указан неизвестный student_id: {student_id}.")
+            if student_id in positions:
+                raise ValueError(f"В порядке съёмки повторяется student_id: {student_id}.")
+            positions[student_id] = index
+    for student in students:
+        student.shoot_order = positions.get(student.student_id)
+
+
 def save_student_ids_order_to_context(
     context: Any,
     photo_session: Any,

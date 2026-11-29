@@ -315,6 +315,19 @@ class StudentTableModel(QAbstractTableModel):
     def get_all_data(self) -> List[Student]:
         return self._data
 
+    def clear_shoot_order(self) -> bool:
+        """Очищает номера съёмки всех учеников и уведомляет представление."""
+        if not any(student.shoot_order is not None for student in self._data):
+            return False
+        for student in self._data:
+            student.shoot_order = None
+        self.dataChanged.emit(
+            self.index(0, self.COL_SHOOT_ORDER),
+            self.index(len(self._data) - 1, self.COL_SHOOT_ORDER),
+            [Qt.DisplayRole, Qt.EditRole],
+        )
+        return True
+
     def insert_row(self, r: int, student: Student):
         self.beginInsertRows(QModelIndex(), r, r)
         self._data.insert(r, student)
