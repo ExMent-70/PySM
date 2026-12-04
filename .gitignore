@@ -163,3 +163,6 @@ server/
 test*/
 test*.*
 PS_demo/
+
+# Разрешить добавление файлов _core.pyd
+!_core.pyd
