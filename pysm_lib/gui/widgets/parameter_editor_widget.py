@@ -425,7 +425,7 @@ class ParameterEditorWidget(QWidget):
             self.table.removeCellWidget(row, target_col)
         
         # 2. Создаем редактор через фабрику
-        options = {"choices": choices}
+        options = {"choices": choices, "allow_context_template": self.mode == EditMode.INSTANCE}
         editor = EditorFactory.create_editor(var_type, value, self.editor_context, options)
         
         if editor:

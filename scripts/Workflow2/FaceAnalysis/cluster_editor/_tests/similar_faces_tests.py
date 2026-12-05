@@ -117,6 +117,7 @@ class WindowHarness(QMainWindow):
         self.data_manager = ClusterDataManager(root, mode="matches", student_list_file=roster)
         self.target = {"name": "Иван Иванов", "student_id": "A7K3-S001"}
         self.spin_similarity_distance = mock.Mock(value=lambda: 0.3)
+        self.filter_cluster_scope = mock.Mock(currentData=lambda: "current")
         self.status_bar = QProgressBar(self)
         self.active_cluster_id = "error_matches"
         self._refresh_left_panel = mock.Mock()
@@ -156,6 +157,7 @@ class GuiTests(unittest.TestCase):
                 self.app.processEvents()
             self.assertTrue(window.data_manager.records)
             self.assertEqual(window.spin_similarity_distance.value(), 0.30)
+            window.filter_tabs.setCurrentIndex(1)
             self.assertTrue(window.spin_similarity_distance.isVisible())
             window.spin_similarity_distance.setValue(0.15)
             self.assertEqual(window.spin_similarity_distance.value(), 0.15)

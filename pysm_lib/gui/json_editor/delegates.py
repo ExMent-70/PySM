@@ -1,5 +1,7 @@
 """Qt delegates and small dialogs used by the visual JSON editor."""
 
+from decimal import Decimal
+
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -13,6 +15,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QStyledItemDelegate,
+    QWidget,
 )
 
 from ...pysm_icons import ICON_CATEGORIES, icons
@@ -35,6 +38,42 @@ class ValueDelegate(QStyledItemDelegate):
         node = index.internalPointer()
         model = index.model()
         field = model.schema.field(node)
+
+        editor = self.create_value_editor(parent, node, model, field, index)
+        if model.schema_mode or "default" not in field:
+            return editor
+
+        default = field["default"]
+        if type(default) is not type(node.value):
+            return editor
+        if isinstance(editor, QDoubleSpinBox):
+            precision = max(0, -Decimal(str(default)).as_tuple().exponent)
+            editor.setDecimals(max(editor.decimals(), min(precision, 17)))
+        if isinstance(editor, (QSpinBox, QDoubleSpinBox)):
+            editor.setMinimum(min(editor.minimum(), default))
+            editor.setMaximum(max(editor.maximum(), default))
+        wrapper = QWidget(parent)
+        layout = QHBoxLayout(wrapper)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        editor.setParent(wrapper)
+        wrapper.value_editor = editor
+        wrapper.default_value = default
+        wrapper.setFocusProxy(editor)
+        layout.addWidget(editor, 1)
+        button = QPushButton(wrapper)
+        if icons:
+            button.setIcon(icons.get_qicon("REFRESH", size=20))
+            button.setIconSize(QSize(20, 20))
+        else:
+            button.setText("Сброс")
+        button.setToolTip("Сбросить значение по умолчанию")
+        button.setAccessibleName("Сбросить значение по умолчанию")
+        layout.addWidget(button)
+        button.clicked.connect(lambda: self.reset_to_default(wrapper))
+        return wrapper
+
+    def create_value_editor(self, parent, node, model, field, index):
 
         if model.schema_mode and index.column() == 1 and node.parent:
             if node.key == "widget":
@@ -87,6 +126,9 @@ class ValueDelegate(QStyledItemDelegate):
 
     def setEditorData(self, editor, index):
         value = index.internalPointer().value
+        self.set_editor_value(getattr(editor, "value_editor", editor), value)
+
+    def set_editor_value(self, editor, value):
         if isinstance(editor, QComboBox):
             text = "" if value is None else str(value)
             pos = editor.findText(text)
@@ -103,6 +145,7 @@ class ValueDelegate(QStyledItemDelegate):
             editor.setText("" if value is None else str(value))
 
     def setModelData(self, editor, model, index):
+        editor = getattr(editor, "value_editor", editor)
         if isinstance(editor, QComboBox):
             model.setData(index, editor.currentText(), Qt.EditRole)
         elif isinstance(editor, QCheckBox):
@@ -111,6 +154,11 @@ class ValueDelegate(QStyledItemDelegate):
             model.setData(index, editor.value(), Qt.EditRole)
         else:
             model.setData(index, editor.text(), Qt.EditRole)
+
+    def reset_to_default(self, editor):
+        self.set_editor_value(editor.value_editor, editor.default_value)
+        self.commitData.emit(editor)
+        self.closeEditor.emit(editor)
 
 
 class NewItemDialog(QDialog):

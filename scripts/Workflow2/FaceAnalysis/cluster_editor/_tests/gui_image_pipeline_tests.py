@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox, QSplitter, QWidget
 
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
@@ -108,6 +108,52 @@ class GuiImagePipelineTests(unittest.TestCase):
             self.assertTrue(_wait_until(lambda: not window._gallery_thumbnail_channels))
             self.assertTrue(_wait_until(lambda: not window._face_panel_channels))
 
+            self.assertEqual(window.filter_tabs.tabText(0), "Информация")
+            self.assertEqual(window.filter_tabs.tabText(1), "Фильтры")
+            window.filter_tabs.setCurrentIndex(1)
+            self.app.processEvents()
+            for left, right in (
+                (window.filter_count_min, window.filter_count_max),
+                (window.filter_beauty_min, window.filter_beauty_max),
+            ):
+                gap = right.x() - (left.x() + left.width())
+                self.assertGreaterEqual(gap, 0)
+                self.assertLessEqual(gap, 40)
+            with mock.patch.object(QMessageBox, "warning") as warning:
+                window.btn_filter_album_photos.setChecked(True)
+                warning.assert_called_once()
+            self.assertFalse(window.btn_filter_album_photos.isChecked())
+            window.filter_photo_type.setCurrentIndex(window.filter_photo_type.findData("portrait"))
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 0))
+            window.btn_reset_filters.click()
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            window.filter_tabs.setCurrentIndex(0)
+
+            (working / "photo_selection.json").write_text(json.dumps({
+                "students": {"A7K3-S001": {"selected_numbers": ["000001"]}},
+            }), encoding="utf-8")
+            (working / "photo_assignments.json").write_text(json.dumps({
+                "schema_version": 2, "assignments": {"A7K3-S001": {"portrait": ["000002"]}},
+            }), encoding="utf-8")
+            window.btn_filter_selected_photos.setChecked(True)
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            window.btn_filter_album_photos.setChecked(True)
+            self.assertFalse(window.btn_filter_selected_photos.isChecked())
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 0))
+            window.btn_filter_album_photos.setChecked(False)
+            (working / "photo_assignments.json").write_text(json.dumps({
+                "schema_version": 2, "assignments": {"A7K3-S001": {"portrait": ["000001"]}},
+            }), encoding="utf-8")
+            window.btn_filter_album_photos.setChecked(True)
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            window.btn_filter_selected_photos.setChecked(True)
+            self.assertFalse(window.btn_filter_album_photos.isChecked())
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            window.btn_filter_selected_photos.setChecked(False)
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            self.assertTrue(_wait_until(lambda: not window._gallery_thumbnail_channels))
+            self.assertTrue(_wait_until(lambda: not window._face_panel_channels))
+
             gallery_item = window.image_list_widget.item(0)
             gallery_pixmap = gallery_item.data(Qt.ItemDataRole.DecorationRole)
             self.assertFalse(gallery_pixmap.isNull())
@@ -174,6 +220,11 @@ class GuiImagePipelineTests(unittest.TestCase):
                     }],
                 },
             }), encoding="utf-8")
+            (second_working / "photo_assignments.json").write_text(json.dumps({
+                "schema_version": 2, "assignments": {"A7K3-S001": {"portrait": ["000002"]}},
+            }), encoding="utf-8")
+            window.btn_filter_album_photos.setChecked(True)
+            self.assertEqual(window.album_photo_numbers, {"000001"})
             success, message = window.begin_working_session_switch(second_json)
             self.assertTrue(success, message)
             self.assertTrue(_wait_until(lambda: window.data_load_thread is None))
@@ -183,11 +234,97 @@ class GuiImagePipelineTests(unittest.TestCase):
                 second_source.name,
             )
             self.assertEqual(window.working_dir, second_working)
+            self.assertTrue(window.btn_filter_album_photos.isChecked())
+            self.assertEqual(window.album_photo_numbers, {"000002"})
             self.assertTrue(
                 _wait_until(lambda: not window.image_pipeline._retired),
                 "old image pipeline was not released after the session switch",
             )
 
+            window.close()
+            self.assertTrue(window.image_loader.wait_for_done(2000))
+            self.app.processEvents()
+
+    def test_cleaning_keeps_filters_and_disables_information_tab(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            working = Path(tmp) / "Session" / "Output" / "Analysis_Test"
+            images = working / "JPG"
+            images.mkdir(parents=True)
+            image = QImage(100, 100, QImage.Format.Format_RGB32)
+            image.fill(QColor("steelblue"))
+            self.assertTrue(image.save(str(images / "photo_000001.jpg")))
+            (working / "info_faces.json").write_text(json.dumps({
+                "photo_000001.jpg": {
+                    "face_count": 1, "original_shape": [100, 100],
+                    "faces": [{"bbox": [5, 5, 90, 90], "face_index": 0, "temp_cluster_label": 0}],
+                },
+            }), encoding="utf-8")
+            window = MainWindow(working, None, "cleaning", 1, "", "")
+            window.show()
+            self.assertTrue(_wait_until(lambda: window.data_load_thread is None))
+            self.assertFalse(window.filter_tabs.isTabEnabled(0))
+            self.assertTrue(window.filter_tabs.isTabEnabled(1))
+            self.assertEqual(window.filter_tabs.currentIndex(), 1)
+            self.assertTrue(window.filter_tabs.isVisible())
+            self.assertGreaterEqual(window.filter_tabs.width(), 240)
+            self.assertFalse(window.main_splitter.isCollapsible(2))
+            legacy = QSplitter()
+            legacy.addWidget(QWidget())
+            legacy.addWidget(QWidget())
+            legacy.resize(1000, 400)
+            legacy.show()
+            self.app.processEvents()
+            self.assertTrue(window.main_splitter.restoreState(legacy.saveState()))
+            self.app.processEvents()
+            self.assertGreaterEqual(window.filter_tabs.width(), 240)
+            legacy.close()
+            self.assertEqual(window.filter_face_scope.findData("cluster"), -1)
+            window.close()
+            self.assertTrue(window.image_loader.wait_for_done(2000))
+            self.app.processEvents()
+
+    def test_all_clusters_filter_combines_photos_and_disables_drag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            working = root / "Session" / "Output" / "Analysis_Test"
+            images = working / "JPG"
+            images.mkdir(parents=True)
+            image = QImage(100, 100, QImage.Format.Format_RGB32)
+            image.fill(QColor("steelblue"))
+            data = {}
+            for index in range(2):
+                name = f"photo_{index + 1:06d}.jpg"
+                self.assertTrue(image.save(str(images / name)))
+                data[name] = {
+                    "face_count": 1, "original_shape": [100, 100],
+                    "location_cluster": index, "location_name": f"location_{index}",
+                    "faces": [{"bbox": [5, 5, 90, 90], "face_index": 0}],
+                }
+            (working / "info_faces.json").write_text(json.dumps(data), encoding="utf-8")
+            roster = root / "class.list"
+            roster.write_text(json.dumps({"list_id": "A7K3", "students": [
+                {"student_id": "A7K3-S001", "surname": "Иванов", "name": "Иван"},
+            ]}), encoding="utf-8")
+            window = MainWindow(working, None, "location", 1, "", "", roster)
+            window.show()
+            self.assertTrue(_wait_until(lambda: window.data_load_thread is None))
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            window.filter_cluster_scope.setCurrentIndex(window.filter_cluster_scope.findData("all"))
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 2))
+            self.assertFalse(window.image_list_widget.dragEnabled())
+            self.assertEqual(
+                {window.image_list_widget.item(i).data(Qt.ItemDataRole.UserRole)["filename"] for i in range(2)},
+                set(data),
+            )
+            window.cluster_list_widget.setCurrentRow(1)
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 2))
+            window.filter_filename.setText("000002")
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            self.assertEqual(window.image_list_widget.item(0).data(Qt.ItemDataRole.UserRole)["filename"], "photo_000002.jpg")
+            window.btn_reset_filters.click()
+            self.assertEqual(window.filter_cluster_scope.currentData(), "current")
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            self.assertTrue(window.image_list_widget.dragEnabled())
             window.close()
             self.assertTrue(window.image_loader.wait_for_done(2000))
             self.app.processEvents()

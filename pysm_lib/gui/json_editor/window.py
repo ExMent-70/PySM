@@ -28,16 +28,17 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QTabWidget,
     QTreeView,
     QVBoxLayout,
     QWidget,
 )
 
 from ... import pysm_context, theme_api
-from ...context_variable_ops import read_context_value, write_context_value
+from ...context_variable_ops import read_context_value, remove_context_value, write_context_value
 from ...pysm_icons import icons
 from .delegates import NewItemDialog, ValueDelegate
-from .model import JsonModel, Node, build_default_schema
+from .model import JsonModel, Node, SchemaIndex, build_default_schema, json_type_name
 
 
 __all__ = [
@@ -51,9 +52,11 @@ __all__ = [
 
 
 SCHEMA_SUFFIX = "__schema"
+REQUIRED_SCHEMA_PROPERTIES = frozenset({"label", "description", "widget", "icon"})
 SCHEMA_FIELD_DEFAULTS = {
     "label": "",
     "description": "",
+    "help": "",
     "widget": "string",
     "icon": "FILE_TXT",
     "min": 0.0,
@@ -61,6 +64,7 @@ SCHEMA_FIELD_DEFAULTS = {
     "step": 0.01,
     "decimals": 4,
 }
+OPTIONAL_SCHEMA_PROPERTIES = {**SCHEMA_FIELD_DEFAULTS, "default": None}
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +91,23 @@ class JsonEditorResult:
         """Return whether the user confirmed the value."""
 
         return self.status in (JsonEditorStatus.SAVED, JsonEditorStatus.UNCHANGED)
+
+
+class SchemaFieldsModel(JsonModel):
+    """Expose field properties without allowing schema structure edits."""
+
+    def flags(self, index):
+        flags = super().flags(index)
+        if index.isValid():
+            node = index.internalPointer()
+            if not node.parent or node.parent.parent is not self.root or node.key not in OPTIONAL_SCHEMA_PROPERTIES:
+                flags &= ~Qt.ItemIsEditable
+        return flags
+
+    def remove_node(self, node):
+        if node.parent and node.parent.parent is self.root and node.key in REQUIRED_SCHEMA_PROPERTIES:
+            return False
+        return super().remove_node(node)
 
 
 def load_context_variable(
@@ -148,6 +169,7 @@ class JsonEditor(QMainWindow):
         schema_mode: bool = False,
         context: Any = None,
         parent: Optional[QWidget] = None,
+        is_new: bool = False,
     ):
         super().__init__(parent)
         self.var_name = var_name
@@ -155,11 +177,17 @@ class JsonEditor(QMainWindow):
         self.schema_mode = schema_mode
         self.msg = msg
         self.context = pysm_context if context is None else context
+        self.is_new = is_new
         self.saved = False
         self.force_close = False
         self.dirty = False
         self.result: Optional[JsonEditorResult] = None
         self.original_data = copy.deepcopy(data)
+        self.original_schema = copy.deepcopy(schema)
+        self.schema_data = copy.deepcopy(schema)
+        self.schema_model = None
+        self._node_paths = {}
+        self._node_types = {}
         self._adjusting_columns = False
         self.description_label: Optional[QLabel] = None
 
@@ -167,9 +195,20 @@ class JsonEditor(QMainWindow):
         self.resize(700, 850)
 
         self.model = JsonModel(copy.deepcopy(data), schema, schema_mode=schema_mode)
-        self.model.dataChanged.connect(self.mark_dirty)
-        self.model.rowsInserted.connect(self.mark_dirty)
-        self.model.rowsRemoved.connect(self.mark_dirty)
+        if self.schema_data is not None and not schema_mode:
+            fields = self.schema_data.setdefault("fields", {})
+            if isinstance(fields, dict):
+                for path, defaults in build_default_schema(var_name, data)["fields"].items():
+                    field = fields.setdefault(path, copy.deepcopy(fields.get(path.split(".")[-1], defaults)))
+                    if isinstance(field, dict):
+                        for name in REQUIRED_SCHEMA_PROPERTIES:
+                            field.setdefault(name, defaults[name])
+        self.initial_schema = copy.deepcopy(self.schema_data)
+        self.model.dataChanged.connect(self.variable_changed)
+        self.model.rowsInserted.connect(self.variable_changed)
+        self.model.rowsRemoved.connect(self.variable_changed)
+        self._node_paths = self.variable_nodes()
+        self._node_types = {node: json_type_name(node.value) for node in self._node_paths}
 
         self.view = QTreeView()
         self.view.setModel(self.model)
@@ -203,9 +242,19 @@ class JsonEditor(QMainWindow):
         central = QWidget()
         layout = QVBoxLayout(central)
         layout.addWidget(self.build_info_label())
-        layout.addWidget(self.view, 1)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.view, "Переменная")
+        self.schema_view = QTreeView()
+        self.schema_view.setAlternatingRowColors(True)
+        self.schema_view.setItemDelegateForColumn(1, ValueDelegate())
+        self.schema_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.schema_view.customContextMenuRequested.connect(self.open_schema_menu)
+        self.tabs.currentChanged.connect(self.tab_changed)
+        layout.addWidget(self.tabs, 1)
         layout.addWidget(self.build_description_panel())
         layout.addLayout(self.build_buttons())
+        if self.schema_data is not None and not self.schema_mode:
+            self.refresh_schema_view()
         self.setCentralWidget(central)
         self.update_description_panel(self.view.currentIndex(), QModelIndex())
         QTimer.singleShot(0, self.adjust_value_column_width)
@@ -267,10 +316,11 @@ class JsonEditor(QMainWindow):
     def build_description_panel(self) -> QLabel:
         self.description_label = QLabel()
         self.description_label.setTextFormat(Qt.RichText)
-        self.description_label.setOpenExternalLinks(True)
+        self.description_label.setOpenExternalLinks(False)
+        self.description_label.linkActivated.connect(self.copy_description_path)
         self.description_label.setWordWrap(True)
         self.description_label.setMinimumHeight(44)
-        self.description_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.description_label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
         self.description_label.setContentsMargins(0, 4, 0, 4)
         return self.description_label
 
@@ -278,6 +328,7 @@ class JsonEditor(QMainWindow):
         if self.description_label is None:
             return
         if not current.isValid():
+            self.description_path = ""
             self.description_label.setText("Описание: выберите элемент JSON.")
             return
 
@@ -285,14 +336,15 @@ class JsonEditor(QMainWindow):
         field = self.model.schema.field(node)
         label = field.get("label")
         description = field.get("description") or field.get("help")
-        path = node.path or "<root>"
+        path = f"{self.var_name}.{node.path}" if node.path else self.var_name
+        self.description_path = f"{{{path}}}"
 
         parts = []
         if label:
             parts.append(f"<b>{html.escape(str(label))}</b>")
         else:
             parts.append(f"<b>{html.escape(str(node.key))}</b>")
-        parts.append(f"<b>Путь:</b> {html.escape(path)}")
+        parts.append(f'<b>Путь:</b> <a href="copy-path" title="Скопировать путь">{html.escape(self.description_path)}</a>')
         if description:
             parts.append(html.escape(str(description)))
         else:
@@ -300,10 +352,15 @@ class JsonEditor(QMainWindow):
 
         self.description_label.setText("<br>".join(parts))
 
+    def copy_description_path(self, link: str):
+        if link == "copy-path" and self.description_path:
+            QApplication.clipboard().setText(self.description_path)
+
     def build_buttons(self) -> QHBoxLayout:
         buttons = QHBoxLayout()
 
         btn_add = QPushButton("Добавить")
+        self.btn_add = btn_add
         btn_expand = QPushButton("Развернуть все")
         btn_collapse = QPushButton("Свернуть все")
         btn_save = QPushButton("Сохранить")
@@ -315,18 +372,19 @@ class JsonEditor(QMainWindow):
             btn_cancel.setIcon(icons.get_qicon("CLOSE"))
 
         btn_add.clicked.connect(lambda: self.create_node(self.model.root))
-        btn_expand.clicked.connect(self.view.expandAll)
-        btn_collapse.clicked.connect(self.view.collapseAll)
+        btn_expand.clicked.connect(lambda: self.tabs.currentWidget().expandAll())
+        btn_collapse.clicked.connect(lambda: self.tabs.currentWidget().collapseAll())
         btn_save.clicked.connect(self.save)
         btn_cancel.clicked.connect(self.cancel)
 
         buttons.addWidget(btn_add)
 
         if not self.schema_mode:
-            btn_make_schema = QPushButton("Создать схему")
+            btn_make_schema = QPushButton("Удалить схему" if self.schema_data is not None else "Создать схему")
+            self.btn_make_schema = btn_make_schema
             if icons:
                 btn_make_schema.setIcon(icons.get_qicon("SETTINGS"))
-            btn_make_schema.clicked.connect(self.create_default_schema)
+            btn_make_schema.clicked.connect(self.toggle_schema)
             buttons.addWidget(btn_make_schema)
         else:
             btn_fill_schema = QPushButton("Заполнить свойства")
@@ -345,11 +403,98 @@ class JsonEditor(QMainWindow):
     def mark_dirty(self, *args):
         self.dirty = True
 
+    def tab_changed(self, index):
+        if hasattr(self, "btn_add"):
+            self.btn_add.setEnabled(self.tabs.currentWidget() is self.view)
+
     def current_data(self) -> Any:
         return self.model.to_python()
 
     def has_changes(self) -> bool:
-        return self.current_data() != self.original_data
+        return self.current_data() != self.original_data or self.schema_data != self.initial_schema
+
+    def variable_nodes(self):
+        result = {}
+        def walk(node):
+            for child in node.children:
+                result[child] = child.path
+                walk(child)
+        walk(self.model.root)
+        return result
+
+    def variable_changed(self, *args):
+        self.mark_dirty()
+        current = self.variable_nodes()
+        if self.schema_data is not None and not self.schema_mode:
+            fields = self.schema_data.setdefault("fields", {})
+            if not isinstance(fields, dict):
+                fields = self.schema_data["fields"] = {}
+            old_paths = self._node_paths
+            moved = {}
+            for node, old_path in old_paths.items():
+                if old_path in fields and (node not in current or current[node] != old_path):
+                    value = fields.pop(old_path)
+                    if node in current:
+                        moved[current[node]] = value
+            fields.update(moved)
+            defaults = build_default_schema(self.var_name, self.current_data())["fields"]
+            for node, path in current.items():
+                if node not in old_paths and path in defaults:
+                    fields.setdefault(path, defaults[path])
+                elif path in fields and isinstance(fields[path], dict):
+                    new_widget = json_type_name(node.value)
+                    if node in self._node_types and self._node_types[node] != new_widget:
+                        fields[path]["widget"] = new_widget
+            self.refresh_schema_view()
+        self._node_paths = current
+        self._node_types = {node: json_type_name(node.value) for node in current}
+
+    def refresh_schema_view(self):
+        fields = self.schema_data.get("fields", {})
+        paths = set(build_default_schema(self.var_name, self.current_data())["fields"])
+        visible_fields = {path: copy.deepcopy(value) for path, value in fields.items() if path in paths} if isinstance(fields, dict) else {}
+        self.schema_model = SchemaFieldsModel(visible_fields, schema_mode=True)
+        self.schema_model.dataChanged.connect(self.schema_changed)
+        self.schema_model.rowsInserted.connect(self.schema_changed)
+        self.schema_model.rowsRemoved.connect(self.schema_changed)
+        self.schema_view.setModel(self.schema_model)
+        self.schema_view.setColumnHidden(3, True)
+        self.schema_view.expandAll()
+        self.schema_view.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.schema_view.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        if self.tabs.indexOf(self.schema_view) < 0:
+            self.tabs.addTab(self.schema_view, "Схема")
+        self.model.schema = SchemaIndex(self.schema_data)
+        self.view.viewport().update()
+        self.view.setColumnHidden(3, not self.model.schema.has_meaningful_labels())
+        self.update_description_panel(self.view.currentIndex(), QModelIndex())
+
+    def schema_changed(self, *args):
+        self.schema_data["fields"].update(self.schema_model.to_python())
+        self.model.schema = SchemaIndex(self.schema_data)
+        self.view.setColumnHidden(3, not self.model.schema.has_meaningful_labels())
+        self.view.viewport().update()
+        self.update_description_panel(self.view.currentIndex(), QModelIndex())
+        self.mark_dirty()
+
+    def open_schema_menu(self, pos):
+        index = self.schema_view.indexAt(pos)
+        if not index.isValid():
+            return
+        node = index.internalPointer()
+        field = node if node.parent is self.schema_model.root else node.parent
+        if not field or field.parent is not self.schema_model.root or not isinstance(field.value, dict):
+            return
+        menu = QMenu(self)
+        for name in OPTIONAL_SCHEMA_PROPERTIES:
+            action = menu.addAction(f"Добавить {name}")
+            variable_node = next((n for n, path in self.variable_nodes().items() if path == field.key), None)
+            action.setEnabled(name not in field.value and (name != "default" or bool(variable_node and variable_node.is_leaf())))
+            action.triggered.connect(lambda checked=False, n=name: self.schema_model.insert_child(field, n, self.default_schema_property_value(field, n)))
+        if node is not field and node.key in OPTIONAL_SCHEMA_PROPERTIES and node.key not in REQUIRED_SCHEMA_PROPERTIES:
+            menu.addSeparator()
+            menu.addAction("Удалить свойство").triggered.connect(lambda: self.schema_model.remove_node(node))
+        menu.exec(self.schema_view.viewport().mapToGlobal(pos))
 
     def open_context_menu(self, pos):
         index = self.view.indexAt(pos)
@@ -385,18 +530,20 @@ class JsonEditor(QMainWindow):
             fill_action.triggered.connect(lambda: self.fill_schema_node_properties(schema_node))
             schema_menu.addAction(fill_action)
 
-        if node.parent and isinstance(node.parent.value, dict):
+        required_property = bool(schema_node and node is not schema_node and node.key in REQUIRED_SCHEMA_PROPERTIES)
+        if node.parent and isinstance(node.parent.value, dict) and not required_property:
             rename_action = QAction("Переименовать ключ...", self)
             if icons:
                 rename_action.setIcon(icons.get_qicon("SETTINGS"))
             rename_action.triggered.connect(lambda: self.rename_node_key(node))
             menu.addAction(rename_action)
 
-        delete_action = QAction("Удалить", self)
-        if icons:
-            delete_action.setIcon(icons.get_qicon("DELETE"))
-        delete_action.triggered.connect(lambda: self.delete_node(node))
-        menu.addAction(delete_action)
+        if not required_property:
+            delete_action = QAction("Удалить", self)
+            if icons:
+                delete_action.setIcon(icons.get_qicon("DELETE"))
+            delete_action.triggered.connect(lambda: self.delete_node(node))
+            menu.addAction(delete_action)
 
         menu.exec(self.view.viewport().mapToGlobal(pos))
 
@@ -412,6 +559,11 @@ class JsonEditor(QMainWindow):
         return None
 
     def default_schema_property_value(self, node: Node, prop_name: str) -> Any:
+        if prop_name == "default":
+            for variable_node, path in self.variable_nodes().items():
+                if path == node.key and variable_node.is_leaf():
+                    return copy.deepcopy(variable_node.value)
+            return None
         if prop_name == "label":
             return str(node.key)
         if prop_name == "widget":
@@ -523,28 +675,52 @@ class JsonEditor(QMainWindow):
         if reply == QMessageBox.Yes:
             self.model.remove_node(node)
 
-    def create_default_schema(self):
-        schema_name = schema_var_name_for(self.var_name)
-        schema_data, _ = load_context_variable(schema_name, self.context)
-        if schema_data and QMessageBox.question(
-            self,
-            "Схема уже существует",
-            f"Перезаписать {schema_name} автоматически созданной схемой?",
-            QMessageBox.Yes | QMessageBox.No,
-        ) != QMessageBox.Yes:
+    def toggle_schema(self):
+        if self.schema_data is None:
+            self.create_default_schema()
             return
+        if QMessageBox.question(self, "Удалить схему", "Удалить схему при сохранении?", QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.schema_data = None
+        self.tabs.removeTab(self.tabs.indexOf(self.schema_view))
+        self.schema_model = None
+        self.model.schema = SchemaIndex(None)
+        self.view.setColumnHidden(3, True)
+        self.view.viewport().update()
+        self.update_description_panel(self.view.currentIndex(), QModelIndex())
+        self.btn_make_schema.setText("Создать схему")
+        self.mark_dirty()
 
-        schema = build_default_schema(self.var_name, self.model.to_python())
-        write_context_value(self.context, schema_name, schema, commit=True)
-        QMessageBox.information(self, "OK", f"Схема сохранена в {schema_name}.")
+    def create_default_schema(self):
+        self.schema_data = build_default_schema(self.var_name, self.current_data())
+        self.refresh_schema_view()
+        self.tabs.setCurrentWidget(self.schema_view)
+        self.btn_make_schema.setText("Удалить схему")
+        self.mark_dirty()
 
     def save(self):
         try:
             data = self.current_data()
-            changed = data != self.original_data
+            data_changed = self.is_new or data != self.original_data
+            schema_changed = not self.schema_mode and self.schema_data != self.original_schema
+            changed = data_changed or schema_changed
+            schema_name = schema_var_name_for(self.var_name)
+            if schema_changed:
+                metadata, _ = load_context_variable(schema_name, self.context)
+                if metadata and metadata.get("read_only"):
+                    raise ValueError(f"Схема '{schema_name}' защищена от записи.")
+            if data_changed:
+                write_context_value(self.context, self.var_name, data, commit=False)
+            if schema_changed:
+                if self.schema_data is None:
+                    remove_context_value(self.context, schema_name, commit=False)
+                else:
+                    write_context_value(self.context, schema_name, copy.deepcopy(self.schema_data), commit=False)
             if changed:
-                write_context_value(self.context, self.var_name, data, commit=True)
+                self.context.commit()
                 self.original_data = copy.deepcopy(data)
+                self.original_schema = copy.deepcopy(self.schema_data)
+                self.is_new = False
             self.saved = True
             self.dirty = False
             if not changed:
@@ -629,6 +805,37 @@ def validate_variable(
     return variable_data, value
 
 
+def validate_new_path(var_name: str, context: Any) -> None:
+    """Reject paths that the structured context writer cannot create safely."""
+
+    if not var_name or not var_name.strip():
+        raise ValueError("Имя переменной не может быть пустым.")
+    parts = var_name.split(".")
+    if any(not part for part in parts):
+        raise ValueError(f"Некорректное имя переменной '{var_name}'.")
+    if len(parts) == 1:
+        return
+    base = context.get_variable(parts[0])
+    if base is None:
+        return
+    if base.get("read_only", False):
+        raise ValueError(f"Переменная '{parts[0]}' защищена от записи.")
+    value = base.get("value")
+    if base.get("type") != "json" or not isinstance(value, dict):
+        raise ValueError(f"Переменная '{parts[0]}' должна быть объектом JSON.")
+    for part in parts[1:]:
+        if isinstance(value, dict):
+            if part not in value:
+                return
+            value = value[part]
+        elif isinstance(value, list):
+            if not part.isascii() or not part.isdigit() or int(part) >= len(value):
+                raise ValueError(f"Недопустимый индекс массива в пути '{var_name}'.")
+            value = value[int(part)]
+        else:
+            raise ValueError(f"Невозможно создать вложенную переменную '{var_name}'.")
+
+
 def load_schema(var_name: str, context: Any = None) -> Optional[dict[str, Any]]:
     """Load the optional ``<var_name>__schema`` context variable."""
 
@@ -665,7 +872,13 @@ def create_json_editor(
     """Create a validated editor window without starting an event loop."""
 
     context = pysm_context if context is None else context
-    variable_data, data = validate_variable(var_name, context)
+    variable_data, _ = load_context_variable(var_name, context)
+    is_new = variable_data is None
+    if is_new:
+        validate_new_path(var_name, context)
+        variable_data, data = {"type": "json", "value": {}, "read_only": False}, {}
+    else:
+        variable_data, data = validate_variable(var_name, context)
     schema_mode = is_schema_variable(var_name)
     schema = load_schema(var_name, context)
     return JsonEditor(
@@ -678,6 +891,7 @@ def create_json_editor(
         schema_mode=schema_mode,
         context=context,
         parent=parent,
+        is_new=is_new,
     )
 
 

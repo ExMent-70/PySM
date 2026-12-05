@@ -65,11 +65,13 @@ try:
     )
     from _lib.editor_dialogs import EnhanceSettingsDialog, FaceSelectorDialog, ask_save_changes
     from _lib.data_manager import ClusterDataManager
+    from _lib.strategies.base import natural_sort_key
     from _lib.editor_ui import EditorUIBuilder
     from _lib.editor_filters import GalleryFilterManager
     from _lib.editor_menus import EditorMenuManager
     from _lib.photo_selection_filter import (
         extract_photo_numbers,
+        load_album_photo_numbers,
         load_selected_photo_numbers,
     )
     from _lib.image_requests import face_thumbnail_request, normalized_face_crop
@@ -182,6 +184,7 @@ class MainWindow(QMainWindow):
 
         self.active_cluster_id: Optional[str] = None
         self.selected_photo_numbers: Optional[set[str]] = None
+        self.album_photo_numbers: Optional[set[str]] = None
         # Быстрый поиск видимого элемента по ключу производного изображения.
         self.gallery_items_map: Dict[str, QListWidgetItem] = {}
         self.image_cache = None
@@ -307,6 +310,8 @@ class MainWindow(QMainWindow):
         self._reload_selected_photo_numbers(
             self.btn_filter_selected_photos.isChecked()
         )
+        self._reload_album_photo_numbers(self.btn_filter_album_photos.isChecked())
+        self.filter_manager.update_summary()
         self._refresh_left_panel()
 
     def _get_image_path(self, filename: str) -> Path:
@@ -442,6 +447,7 @@ class MainWindow(QMainWindow):
             self.active_cluster_id = None
             self.image_list_widget.clear()
             self.gallery_label.setText("Галерея")
+            self.filter_result_label.setText("Результат: —")
 
         # --- Снимаем блокировку сигналов ---
         self.cluster_list_widget.blockSignals(False)
@@ -570,6 +576,8 @@ class MainWindow(QMainWindow):
         Основная логика обработки перемещения (вынесена из _handle_drop).
         """
         if self.similar_faces_controller.busy:
+            return
+        if self.filter_cluster_scope.currentData() == "all":
             return
         target_data = self._get_cluster_item_data_by_id(target_id)
         target_display_name = target_data["name"] if target_data else ""
@@ -761,6 +769,8 @@ class MainWindow(QMainWindow):
     def _on_selected_photos_toggled(self, checked: bool):
         """Перезагружает общий выбор и обновляет текущую галерею."""
 
+        if checked and self.btn_filter_album_photos.isChecked():
+            self.btn_filter_album_photos.setChecked(False)
         self._reload_selected_photo_numbers(checked)
 
         if self.active_cluster_id is not None:
@@ -786,11 +796,51 @@ class MainWindow(QMainWindow):
                 self.btn_filter_selected_photos.setToolTip(
                     f"{tooltip}\nФайл не найден: {selection_path}"
                 )
+                QMessageBox.warning(self, "Фильтр выбранных фотографий", f"Файл не найден: {selection_path}")
+                self.btn_filter_selected_photos.blockSignals(True)
+                self.btn_filter_selected_photos.setChecked(False)
+                self.btn_filter_selected_photos.blockSignals(False)
             else:
                 self.btn_filter_selected_photos.setToolTip(
                     f"{tooltip}\n"
                     f"Загружено уникальных номеров: {len(self.selected_photo_numbers)}"
                 )
+
+    @Slot(bool)
+    def _on_album_photos_toggled(self, checked: bool):
+        """Выбирает фотографии альбома вместо пользовательского отбора."""
+
+        if checked and self.btn_filter_selected_photos.isChecked():
+            self.btn_filter_selected_photos.setChecked(False)
+        self._reload_album_photo_numbers(checked)
+        if self.active_cluster_id is not None:
+            self._render_gallery(self.active_cluster_id)
+
+    def _reload_album_photo_numbers(self, checked: bool) -> None:
+        self.album_photo_numbers = None
+        tooltip = "Только фотографии, выбранные для альбома"
+        self.btn_filter_album_photos.setToolTip(tooltip)
+        if not checked:
+            return
+        path = self.working_dir / "photo_assignments.json"
+        try:
+            self.album_photo_numbers = load_album_photo_numbers(path)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Фильтр фотографий альбома", str(exc))
+            self.btn_filter_album_photos.blockSignals(True)
+            self.btn_filter_album_photos.setChecked(False)
+            self.btn_filter_album_photos.blockSignals(False)
+            return
+        if self.album_photo_numbers is None:
+            self.btn_filter_album_photos.setToolTip(f"{tooltip}\nФайл не найден: {path}")
+            QMessageBox.warning(self, "Фильтр фотографий альбома", f"Файл не найден: {path}")
+            self.btn_filter_album_photos.blockSignals(True)
+            self.btn_filter_album_photos.setChecked(False)
+            self.btn_filter_album_photos.blockSignals(False)
+        else:
+            self.btn_filter_album_photos.setToolTip(
+                f"{tooltip}\nЗагружено уникальных номеров: {len(self.album_photo_numbers)}"
+            )
 
     @Slot(QListWidgetItem, QListWidgetItem)
     def _on_cluster_selected(self, current: QListWidgetItem, prev: QListWidgetItem):
@@ -806,6 +856,7 @@ class MainWindow(QMainWindow):
 
         self._stop_loader()
         self.active_cluster_id = cid
+        self.filter_manager.update_summary()
         self._render_gallery(cid)
 
     def _render_gallery(self, cluster_id: str, preserve_state: bool = False):
@@ -825,18 +876,30 @@ class MainWindow(QMainWindow):
             return
 
         has_gallery_filters = self.filter_manager.has_active_filters()
-        has_selection_filter = (
-            self.btn_filter_selected_photos.isChecked()
-            and self.selected_photo_numbers is not None
-        )
+        active_numbers = None
+        if self.btn_filter_selected_photos.isChecked():
+            active_numbers = self.selected_photo_numbers
+        elif self.btn_filter_album_photos.isChecked():
+            active_numbers = self.album_photo_numbers
+        has_selection_filter = active_numbers is not None
         has_filters = has_gallery_filters or has_selection_filter
 
         self.image_list_widget.clear()
         self.gallery_items_map.clear()
 
         filenames = self.data_manager.get_files_for_cluster(dict(), cluster_id)
+        all_clusters = self.filter_cluster_scope.currentData() == "all"
+        if all_clusters:
+            cluster_ids = set(self.data_manager.get_clusters()) | {"group", "trash", "error_matches", "-1"}
+            filenames = sorted(
+                {name for cid in cluster_ids
+                 for name in self.data_manager.get_files_for_cluster(dict(), cid)},
+                key=natural_sort_key,
+            )
+            cdata = dict(cdata, name="Все кластеры", count=len(filenames))
         if not filenames:
             self.gallery_label.setText(f"Галерея: {cdata['name']} (0 фото)")
+            self.filter_result_label.setText("Результат: 0 из 0")
             return
 
         self._begin_gallery_loader()
@@ -845,12 +908,14 @@ class MainWindow(QMainWindow):
         self._gallery_build_state = {
             "generation": generation,
             "cluster_id": cluster_id,
+            "all_clusters": all_clusters,
             "cdata": cdata,
             "filenames": filenames,
             "index": 0,
-            "visible_count": 0,
+            "visible_filenames": set(),
             "has_gallery_filters": has_gallery_filters,
             "has_selection_filter": has_selection_filter,
+            "selection_numbers": active_numbers,
             "has_filters": has_filters,
             "preserve_state": preserve_state,
             "saved_scroll": saved_scroll,
@@ -893,7 +958,7 @@ class MainWindow(QMainWindow):
 
     def _add_gallery_file_items(self, state: Dict[str, Any], fname: str) -> List[Dict[str, Any]]:
         if state["has_selection_filter"] and not (
-            extract_photo_numbers(fname) & self.selected_photo_numbers
+            extract_photo_numbers(fname) & state["selection_numbers"]
         ):
             return []
 
@@ -906,7 +971,9 @@ class MainWindow(QMainWindow):
         if self.mode == 'cleaning':
             target_faces = []
             for i, face in enumerate(record.faces):
-                if state["cluster_id"] == "trash":
+                if state["all_clusters"]:
+                    target_faces.append(i)
+                elif state["cluster_id"] == "trash":
                     if face.is_trash:
                         target_faces.append(i)
                 else:
@@ -955,10 +1022,10 @@ class MainWindow(QMainWindow):
                         pass
 
             user_data["face_count"] = record.face_count
-            if state["has_gallery_filters"] and not self.filter_manager.passes(user_data):
+            if state["has_gallery_filters"] and not self.filter_manager.passes(record, fname, state["cluster_id"]):
                 continue
 
-            state["visible_count"] += 1
+            state["visible_filenames"].add(fname)
             item = QListWidgetItem(display_name)
             item.setData(Qt.ItemDataRole.UserRole, user_data)
 
@@ -1001,7 +1068,8 @@ class MainWindow(QMainWindow):
                 self.status_bar.reset()
 
         cdata = state["cdata"]
-        visible_count = state["visible_count"]
+        visible_count = len(state["visible_filenames"])
+        self.filter_result_label.setText(f"Результат: {visible_count} из {cdata['count']}")
         if state["has_filters"]:
             self.gallery_label.setText(f"Галерея: {cdata['name']} (Показано {visible_count} из {cdata['count']})")
         else:

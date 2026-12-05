@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 import unittest
+import copy
+from unittest.mock import patch
 from typing import Any, Dict, Optional
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QStyleOptionViewItem, QWidget
 
 from pysm_lib.pysm_context import PySMContext
 from pysm_lib.pysm_json_editor import (
@@ -101,6 +103,19 @@ class JsonEditorApiTests(unittest.TestCase):
         self.assertIsNotNone(schema)
         self.assertEqual(schema["fields"]["name"]["label"], "Название")
 
+    def test_description_link_copies_full_variable_path(self) -> None:
+        editor = create_json_editor("project.settings", context=make_context())
+        node = next(n for n in editor.model.root.children if n.key == "quality")
+        index = editor.model.index_for_node(node)
+        editor.update_description_panel(index, index)
+        clipboard = QApplication.clipboard()
+        previous = clipboard.text()
+        try:
+            editor.description_label.linkActivated.emit("copy-path")
+            self.assertEqual(clipboard.text(), "{project.settings.quality}")
+        finally:
+            clipboard.setText(previous)
+
     def test_create_editor_saves_through_supplied_context(self) -> None:
         context = make_context()
         editor = create_json_editor("project", context=context, title="Test")
@@ -137,6 +152,47 @@ class JsonEditorApiTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "защищена от записи"):
             create_json_editor("project", context=context)
 
+    def test_missing_variable_created_only_on_save_even_when_empty(self) -> None:
+        context = make_context()
+        editor = create_json_editor("new_variable", context=context)
+        self.assertEqual(editor.current_data(), {})
+        self.assertFalse(context.exists("new_variable"))
+        editor.cancel()
+        self.assertFalse(context.exists("new_variable"))
+        editor = create_json_editor("new_variable", context=context)
+        editor.save()
+        self.assertEqual(context.get("new_variable"), {})
+        self.assertEqual(context.get_variable("new_variable")["type"], "json")
+        self.assertEqual(editor.result.status, JsonEditorStatus.SAVED)
+
+    def test_missing_variable_and_schema_are_saved_together(self) -> None:
+        context = make_context()
+        editor = create_json_editor("new_variable", context=context)
+        editor.model.insert_child(editor.model.root, "name", "Album")
+        editor.create_default_schema()
+        self.assertFalse(context.exists("new_variable"))
+        self.assertFalse(context.exists("new_variable__schema"))
+        editor.save()
+        self.assertEqual(context.get("new_variable"), {"name": "Album"})
+        self.assertIn("name", context.get("new_variable__schema")["fields"])
+
+    def test_missing_nested_path_creation_and_invalid_paths(self) -> None:
+        context = make_context()
+        editor = create_json_editor("project.settings.new", context=context)
+        editor.save()
+        self.assertEqual(context.get_structured("project.settings.new"), {})
+        editor = create_json_editor("new_base.child", context=context)
+        editor.save()
+        self.assertEqual(context.get_structured("new_base.child"), {})
+        with self.assertRaises(ValueError):
+            create_json_editor("project.name.child", context=context)
+        context.set("items", {"values": []})
+        with self.assertRaises(ValueError):
+            create_json_editor("items.values.0", context=context)
+        context.get_variable("project")["read_only"] = True
+        with self.assertRaisesRegex(ValueError, "защищена от записи"):
+            create_json_editor("project.missing", context=context)
+
     def test_blocking_api_uses_local_event_loop_and_returns_cancel(self) -> None:
         context = make_context()
 
@@ -149,11 +205,117 @@ class JsonEditorApiTests(unittest.TestCase):
             editor.cancel()
 
         QTimer.singleShot(0, cancel_open_editor)
-        result = edit_json_variable("project", context=context, apply_theme=False)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            result = edit_json_variable("project", context=context, apply_theme=False)
 
         self.assertEqual(result.status, JsonEditorStatus.CANCELLED)
         self.assertFalse(result.saved)
         self.assertEqual(context.get("project")["name"], "Album")
+
+    def test_schema_creation_and_cancel_do_not_write_context(self) -> None:
+        context = make_context()
+        context.remove("project__schema")
+        before = copy.deepcopy(context._raw_context_data_cache)
+        editor = create_json_editor("project", context=context)
+        editor.create_default_schema()
+        self.assertEqual(editor.tabs.count(), 2)
+        self.assertEqual(context._raw_context_data_cache, before)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            editor.cancel()
+        self.assertEqual(context._raw_context_data_cache, before)
+
+    def test_schema_creation_and_deletion_are_saved_only_on_save(self) -> None:
+        context = make_context()
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        editor.create_default_schema()
+        editor.save()
+        self.assertTrue(context.exists("project__schema"))
+        editor = create_json_editor("project", context=context)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            editor.toggle_schema()
+            self.assertTrue(context.exists("project__schema"))
+            editor.cancel()
+        self.assertTrue(context.exists("project__schema"))
+        editor = create_json_editor("project", context=context)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            editor.toggle_schema()
+        editor.save()
+        self.assertFalse(context.exists("project__schema"))
+
+    def test_schema_tracks_rename_delete_and_array_reindex(self) -> None:
+        context = make_context()
+        context.set("project", {"group": {"name": "A"}, "items": [{"x": 1}, {"x": 2}]})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        editor.create_default_schema()
+        editor.schema_data["fields"]["items.1.x"]["description"] = "second"
+        group, items = editor.model.root.children
+        editor.model.rename_key(group, "renamed")
+        self.assertIn("renamed.name", editor.schema_data["fields"])
+        self.assertNotIn("group.name", editor.schema_data["fields"])
+        editor.model.remove_node(items.children[0])
+        self.assertEqual(editor.schema_data["fields"]["items.0.x"]["description"], "second")
+        self.assertNotIn("items.1.x", editor.schema_data["fields"])
+        editor.model.insert_child(group, "new", "value")
+        self.assertIn("renamed.new", editor.schema_data["fields"])
+        editor.save()
+        self.assertIn("renamed.new", context.get("project__schema")["fields"])
+
+    def test_schema_property_edit_saves_without_variable_changes(self) -> None:
+        context = make_context()
+        editor = create_json_editor("project", context=context)
+        field = next(n for n in editor.schema_model.root.children if n.key == "name")
+        label = next(n for n in field.children if n.key == "label")
+        self.assertFalse(editor.schema_model.flags(editor.schema_model.index_for_node(field, 1)) & Qt.ItemIsEditable)
+        editor.schema_model.setData(editor.schema_model.index_for_node(label, 1), "Новое имя")
+        editor.save()
+        self.assertEqual(context.get("project__schema")["fields"]["name"]["label"], "Новое имя")
+        self.assertEqual(editor.result.status, JsonEditorStatus.SAVED)
+
+    def test_required_schema_properties_are_added_and_cannot_be_removed(self) -> None:
+        context = make_context()
+        editor = create_json_editor("project", context=context)
+        field = next(n for n in editor.schema_model.root.children if n.key == "name")
+        self.assertTrue({"label", "description", "widget", "icon"} <= set(field.value))
+        for name in ("label", "description", "widget", "icon"):
+            node = next(child for child in field.children if child.key == name)
+            self.assertFalse(editor.schema_model.remove_node(node))
+        editor.save()
+        self.assertIn("description", context.get("project__schema")["fields"]["name"])
+
+    def test_defaults_use_value_type_and_reset_in_editor(self) -> None:
+        context = make_context()
+        context.set("project", {"count": 0, "active": False, "text": "initial", "empty": None})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        editor.create_default_schema()
+        for node in editor.model.root.children:
+            field = next(n for n in editor.schema_model.root.children if n.key == node.path)
+            default = editor.default_schema_property_value(field, "default")
+            self.assertEqual(default, node.value)
+            editor.schema_model.insert_child(field, "default", default)
+        original = {node.key: node.value for node in editor.model.root.children}
+        for node in editor.model.root.children:
+            if node.value is not None:
+                node.value = {"count": 5, "active": True, "text": "changed"}[node.key]
+            index = editor.model.index_for_node(node, 1)
+            delegate = editor.view.itemDelegateForColumn(1)
+            parent = QWidget()
+            widget = delegate.createEditor(parent, QStyleOptionViewItem(), index)
+            delegate.setEditorData(widget, index)
+            self.assertTrue(hasattr(widget, "value_editor"))
+            def commit_reset(active_editor):
+                delegate.setModelData(active_editor, editor.model, index)
+            delegate.commitData.connect(commit_reset)
+            widget.findChild(QPushButton).click()
+            delegate.commitData.disconnect(commit_reset)
+            self.assertEqual(node.value, original[node.key])
+        editor.save()
+        fields = context.get("project__schema")["fields"]
+        self.assertIs(fields["active"]["default"], False)
+        self.assertEqual(fields["count"]["default"], 0)
+        self.assertIsNone(fields["empty"]["default"])
 
 
 if __name__ == "__main__":

@@ -7,12 +7,13 @@
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QSplitter,
-    QLineEdit, QMenu, QListWidget, QSlider, QTextEdit, QProgressBar, QSpinBox, QDoubleSpinBox,
+    QLineEdit, QMenu, QListWidget, QSlider, QTextEdit, QProgressBar, QTabWidget,
 )
 from PySide6.QtCore import Qt
 
 from .editor_widgets import ImageDragListWidget, ClusterDropListWidget, FaceDetailsWidget
 from .editor_delegates import FACE_MIN, FACE_MAX, FACE_SIZE, FACE_SIZE_PORTRAIT
+from .filter_panel import build_filter_panel
 
 # --- Интеграция с контекстом системы ---
 try:
@@ -136,124 +137,19 @@ class EditorUIBuilder:
         
         center_layout.addWidget(window.image_list_widget, 1)
 
-        # --- Панель фильтров ---
-        filter_widget = QWidget()
-        filter_layout = QVBoxLayout(filter_widget)
-        filter_layout.setContentsMargins(0, 0, 0, 5)
-        
-        row1 = QHBoxLayout()
-        row1.addStretch()
-        row1.addSpacing(10)
-        row1.addWidget(QLabel("Пол:"))
-        
-        window.btn_filter_male = QPushButton("")
-        if pysm_icons: window.btn_filter_male.setIcon(pysm_icons.get_qicon("GENDER_MALE", 16))
-        window.btn_filter_male.setCheckable(True)
-        window.btn_filter_male.setToolTip("Только мужчины")
-        
-        window.btn_filter_female = QPushButton("")
-        if pysm_icons: window.btn_filter_female.setIcon(pysm_icons.get_qicon("GENDER_FEMALE", 16))
-        window.btn_filter_female.setCheckable(True)
-        window.btn_filter_female.setToolTip("Только женщины")
-        
-        row1.addWidget(window.btn_filter_male)
-        row1.addWidget(window.btn_filter_female)
-        row1.addSpacing(10)
-        
-        row1.addWidget(QLabel("Лицо:"))
-        window.btn_filter_eyes = QPushButton("")
-        if pysm_icons: window.btn_filter_eyes.setIcon(pysm_icons.get_qicon("EYE_CLOSED", 16))
-        window.btn_filter_eyes.setCheckable(True)
-        window.btn_filter_eyes.setToolTip("Есть лицо с закрытыми глазами")
-        
-        window.btn_filter_mouth = QPushButton("")
-        if pysm_icons: window.btn_filter_mouth.setIcon(pysm_icons.get_qicon("MOUTH_OPEN", 16))
-        window.btn_filter_mouth.setCheckable(True)
-        window.btn_filter_mouth.setToolTip("Есть лицо с открытым ртом")
-        
-        row1.addWidget(window.btn_filter_eyes)
-        row1.addWidget(window.btn_filter_mouth)
-
-        window.btn_filter_beauty = QPushButton("✨ AI Оценка")
-        window.btn_filter_beauty.setCheckable(True)
-        window.btn_filter_beauty.setToolTip("AI-оценка выше указанного значения")
-        
-        window.spin_beauty_score = QSpinBox()
-        window.spin_beauty_score.setPrefix("> ")
-        window.spin_beauty_score.setRange(0, 100)
-        window.spin_beauty_score.setValue(15)
-        window.spin_beauty_score.setEnabled(False)
-        
-        row1.addWidget(window.btn_filter_beauty)
-        row1.addWidget(window.spin_beauty_score)
-        row1.addSpacing(10)
-        
-        row1.addWidget(QLabel("Тип фото:"))       
-        window.btn_filter_portrait = QPushButton("")
-        if pysm_icons: window.btn_filter_portrait.setIcon(pysm_icons.get_qicon("PHOTO_PORTRAIT", 16))
-        window.btn_filter_portrait.setCheckable(True)
-        window.btn_filter_portrait.setToolTip("Только портретные фотографии")
-        
-        window.btn_filter_group = QPushButton("")
-        if pysm_icons: window.btn_filter_group.setIcon(pysm_icons.get_qicon("PHOTO_GROUP", 16))
-        window.btn_filter_group.setCheckable(True)
-        window.btn_filter_group.setToolTip("Только групповые фотографии")
-        
-        window.spin_group_count = QSpinBox()
-        window.spin_group_count.setPrefix("< ")
-        window.spin_group_count.setSuffix(" чел.")
-        window.spin_group_count.setRange(2, 100)
-        window.spin_group_count.setValue(5)
-        window.spin_group_count.setEnabled(False)
-        
-        row1.addWidget(window.btn_filter_portrait)
-        row1.addWidget(window.btn_filter_group)
-        row1.addWidget(window.spin_group_count)
-        row1.addSpacing(10)
-
-        window.btn_filter_selected_photos = QPushButton("")
-        if pysm_icons:
-            window.btn_filter_selected_photos.setIcon(
-                pysm_icons.get_qicon("SELECT_FILES", 16)
-            )
-        window.btn_filter_selected_photos.setCheckable(True)
-        window.btn_filter_selected_photos.setToolTip(
-            "Только фотографии, выбранные пользователями"
-        )
-        window.btn_filter_selected_photos.toggled.connect(
-            window._on_selected_photos_toggled
-        )
-        row1.addWidget(window.btn_filter_selected_photos)
-        if window.mode == "matches":
-            from .similar_faces_controller import DEFAULT_SIMILARITY_DISTANCE
-
-            row1.addWidget(QLabel("Порог сходства:"))
-            window.spin_similarity_distance = QDoubleSpinBox()
-            window.spin_similarity_distance.setRange(0.0, 2.0)
-            window.spin_similarity_distance.setDecimals(2)
-            window.spin_similarity_distance.setSingleStep(0.01)
-            window.spin_similarity_distance.setValue(DEFAULT_SIMILARITY_DISTANCE)
-            window.spin_similarity_distance.setToolTip(
-                "Максимальное косинусное расстояние при поиске похожих неопознанных лиц. "
-                "Меньше значение — строже отбор. Это настройка поиска, а не фильтр галереи."
-            )
-            row1.addWidget(window.spin_similarity_distance)
-        row1.addStretch()
-        
-        filter_layout.addLayout(row1)
-        center_layout.addWidget(filter_widget)
-        # ----------------------------------
+        filter_widget = build_filter_panel(window)
 
         # =====================================================================
         # 3. RIGHT PANEL (Детали лица)
         # =====================================================================
         window.main_splitter.addWidget(left_widget)
         window.main_splitter.addWidget(center_widget)
+        window.filter_tabs = QTabWidget()
+        right_widget = QWidget()
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
         
         if window.data_manager.strategy.show_face_details_panel():
-            right_widget = QWidget()
-            right_layout = QVBoxLayout(right_widget)
-            right_layout.setContentsMargins(0, 0, 0, 0)
             
             window.photo_info_label = QLabel("Информация о фото")
             right_layout.addWidget(window.photo_info_label)
@@ -289,14 +185,20 @@ class EditorUIBuilder:
             window.face_info_viewer.setReadOnly(True)
             right_layout.addWidget(window.face_info_viewer, 24)
 
-            window.main_splitter.addWidget(right_widget)
-            
-            window.main_splitter.setStretchFactor(0, 30)
-            window.main_splitter.setStretchFactor(1, 35)
-            window.main_splitter.setStretchFactor(2, 35)
         else:
-            window.main_splitter.setStretchFactor(0, 35)
-            window.main_splitter.setStretchFactor(1, 65)
+            right_layout.addWidget(QLabel("Информация о лицах недоступна в режиме cleaning."))
+        window.filter_tabs.addTab(right_widget, "Информация")
+        window.filter_tabs.addTab(filter_widget, "Фильтры")
+        window.filter_tabs.setMinimumWidth(240)
+        if not window.data_manager.strategy.show_face_details_panel():
+            window.filter_tabs.setTabEnabled(0, False)
+            window.filter_tabs.setTabToolTip(0, "Информация о лицах недоступна в режиме cleaning.")
+            window.filter_tabs.setCurrentIndex(1)
+        window.main_splitter.addWidget(window.filter_tabs)
+        window.main_splitter.setCollapsible(2, False)
+        window.main_splitter.setStretchFactor(0, 30)
+        window.main_splitter.setStretchFactor(1, 45)
+        window.main_splitter.setStretchFactor(2, 25)
 
         window.status_bar = QProgressBar()
         window.status_bar.setTextVisible(True)

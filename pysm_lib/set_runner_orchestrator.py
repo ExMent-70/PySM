@@ -725,6 +725,11 @@ class SetRunnerOrchestrator(QObject):
             self._finalize_run(was_stopped=True)
             return
 
+        args_for_run = {
+            name: self._resolve_launch_argument(value)
+            for name, value in args_for_run.items()
+        }
+
         # Создаем раннер и передаем ему коллбэк для маршрутизации
         runner = ScriptRunner(
             script_info=script_info,
@@ -754,6 +759,16 @@ class SetRunnerOrchestrator(QObject):
             self._log_script_start_info_silent(entry_to_run)
             
         runner.run(entry_to_run.instance_id)
+
+    def _resolve_launch_argument(self, value):
+        """Разрешает строковые аргументы по снимку контекста перед запуском."""
+        if isinstance(value, str):
+            return PySMContext._resolve_template_from_snapshot(
+                value, self._context_snapshot_cache
+            )
+        if isinstance(value, list):
+            return [self._resolve_launch_argument(item) for item in value]
+        return value
 
     def _handle_script_output(self, instance_id: str, stream: str, line: str):
         self.log_message.emit(f"script_{stream}", line)

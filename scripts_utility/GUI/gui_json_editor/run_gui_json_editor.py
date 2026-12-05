@@ -162,6 +162,10 @@ def main() -> int:
         logger.error(format_error(str(exc)))
         return 1
 
+    if result.status == JsonEditorStatus.CANCELLED and not pysm_context.exists(config.var_name):
+        logger.info("Переменная '%s' не создана: редактирование отменено.", config.var_name)
+        return 0
+
     value = json.dumps(result.value, ensure_ascii=False, indent=2)
     logger.info(format_success(config.var_name, value))
     return 0

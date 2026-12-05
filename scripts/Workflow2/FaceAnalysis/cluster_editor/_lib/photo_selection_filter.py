@@ -24,7 +24,7 @@ def load_selected_photo_numbers(path: Path) -> set[str] | None:
         return None
     try:
         data: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Не удалось прочитать {path.name}: {exc}") from exc
 
     if not isinstance(data, dict):
@@ -52,3 +52,31 @@ def load_selected_photo_numbers(path: Path) -> set[str] | None:
             selected.add(number)
 
     return selected
+
+
+def load_album_photo_numbers(path: Path) -> set[str] | None:
+    """Объединяет номера из назначений schema 2 всех учеников и локаций."""
+
+    if not path.is_file():
+        return None
+    try:
+        data: Any = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Не удалось прочитать {path.name}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != 2:
+        raise ValueError(f"{path.name}: поддерживается только schema_version=2.")
+    assignments = data.get("assignments")
+    if not isinstance(assignments, dict):
+        raise ValueError(f"{path.name}: поле assignments должно быть объектом.")
+    numbers: set[str] = set()
+    for student_id, locations in assignments.items():
+        if not isinstance(locations, dict):
+            raise ValueError(f"{path.name}: назначения {student_id} должны быть объектом.")
+        for location, values in locations.items():
+            if not isinstance(values, list):
+                raise ValueError(f"{path.name}: назначения {student_id}/{location} должны быть массивом.")
+            for value in values:
+                if not isinstance(value, str) or not PHOTO_NUMBER_RE.fullmatch(value):
+                    raise ValueError(f"{path.name}: номер {value!r} должен быть строкой из шести цифр.")
+                numbers.add(value)
+    return numbers
