@@ -2,9 +2,13 @@
 
 import copy
 import html
+import json
 import logging
+import shutil
+import tempfile
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import (
@@ -19,6 +23,7 @@ from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -379,14 +384,7 @@ class JsonEditor(QMainWindow):
 
         buttons.addWidget(btn_add)
 
-        if not self.schema_mode:
-            btn_make_schema = QPushButton("Удалить схему" if self.schema_data is not None else "Создать схему")
-            self.btn_make_schema = btn_make_schema
-            if icons:
-                btn_make_schema.setIcon(icons.get_qicon("SETTINGS"))
-            btn_make_schema.clicked.connect(self.toggle_schema)
-            buttons.addWidget(btn_make_schema)
-        else:
+        if self.schema_mode:
             btn_fill_schema = QPushButton("Заполнить свойства")
             if icons:
                 btn_fill_schema.setIcon(icons.get_qicon("SETTINGS"))
@@ -479,13 +477,17 @@ class JsonEditor(QMainWindow):
 
     def open_schema_menu(self, pos):
         index = self.schema_view.indexAt(pos)
+        menu = QMenu(self)
         if not index.isValid():
+            self.add_variable_actions(menu)
+            menu.exec(self.schema_view.viewport().mapToGlobal(pos))
             return
         node = index.internalPointer()
         field = node if node.parent is self.schema_model.root else node.parent
         if not field or field.parent is not self.schema_model.root or not isinstance(field.value, dict):
+            self.add_variable_actions(menu)
+            menu.exec(self.schema_view.viewport().mapToGlobal(pos))
             return
-        menu = QMenu(self)
         for name in OPTIONAL_SCHEMA_PROPERTIES:
             action = menu.addAction(f"Добавить {name}")
             variable_node = next((n for n, path in self.variable_nodes().items() if path == field.key), None)
@@ -494,15 +496,19 @@ class JsonEditor(QMainWindow):
         if node is not field and node.key in OPTIONAL_SCHEMA_PROPERTIES and node.key not in REQUIRED_SCHEMA_PROPERTIES:
             menu.addSeparator()
             menu.addAction("Удалить свойство").triggered.connect(lambda: self.schema_model.remove_node(node))
+        menu.addSeparator()
+        self.add_variable_actions(menu)
         menu.exec(self.schema_view.viewport().mapToGlobal(pos))
 
     def open_context_menu(self, pos):
         index = self.view.indexAt(pos)
+        menu = QMenu(self)
         if not index.isValid():
+            self.add_variable_actions(menu)
+            menu.exec(self.view.viewport().mapToGlobal(pos))
             return
 
         node = index.internalPointer()
-        menu = QMenu(self)
 
         if isinstance(node.value, (dict, list)):
             add_action = QAction("Добавить в узел...", self)
@@ -545,7 +551,26 @@ class JsonEditor(QMainWindow):
             delete_action.triggered.connect(lambda: self.delete_node(node))
             menu.addAction(delete_action)
 
+        if menu.actions():
+            menu.addSeparator()
+        self.add_variable_actions(menu)
         menu.exec(self.view.viewport().mapToGlobal(pos))
+
+    def add_variable_actions(self, menu: QMenu):
+        """Add actions for the complete variable, regardless of selection."""
+        export_action = menu.addAction("Экспортировать переменную...")
+        import_action = menu.addAction("Импортировать переменную...")
+        if icons:
+            export_action.setIcon(icons.get_qicon("EXPORT"))
+            import_action.setIcon(icons.get_qicon("IMPORT"))
+        export_action.triggered.connect(self.export_variable)
+        import_action.triggered.connect(self.import_variable)
+        if not self.schema_mode:
+            title = "Удалить схему" if self.schema_data is not None else "Создать схему"
+            schema_action = menu.addAction(title)
+            if icons:
+                schema_action.setIcon(icons.get_qicon("SCHEMA_REMOVE" if self.schema_data is not None else "SCHEMA_ADD"))
+            schema_action.triggered.connect(self.toggle_schema)
 
     def get_schema_field_node(self, node: Node) -> Optional[Node]:
         if not self.schema_mode:
@@ -681,22 +706,141 @@ class JsonEditor(QMainWindow):
             return
         if QMessageBox.question(self, "Удалить схему", "Удалить схему при сохранении?", QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
+        self.clear_schema_view()
+        self.mark_dirty()
+
+    def clear_schema_view(self):
+        """Remove the schema tab and its display metadata from the draft."""
         self.schema_data = None
-        self.tabs.removeTab(self.tabs.indexOf(self.schema_view))
+        index = self.tabs.indexOf(self.schema_view)
+        if index >= 0:
+            self.tabs.removeTab(index)
         self.schema_model = None
         self.model.schema = SchemaIndex(None)
         self.view.setColumnHidden(3, True)
         self.view.viewport().update()
         self.update_description_panel(self.view.currentIndex(), QModelIndex())
-        self.btn_make_schema.setText("Создать схему")
-        self.mark_dirty()
 
     def create_default_schema(self):
         self.schema_data = build_default_schema(self.var_name, self.current_data())
         self.refresh_schema_view()
         self.tabs.setCurrentWidget(self.schema_view)
-        self.btn_make_schema.setText("Удалить схему")
         self.mark_dirty()
+
+    def export_variable(self):
+        """Export the current draft and its optional schema as JSON files."""
+        directory = QFileDialog.getExistingDirectory(self, "Папка для экспорта переменной")
+        if not directory:
+            return
+        try:
+            if any(char in self.var_name for char in '<>:"/\\|?*') or self.var_name in ("", ".", ".."):
+                raise ValueError("Имя переменной нельзя использовать как имя файла Windows.")
+            target = Path(directory) / f"{self.var_name}.var"
+            schema_path = Path(directory) / f"{self.var_name}.sxema"
+            if self.schema_data is None and schema_path.exists():
+                raise ValueError(f"Рядом уже существует файл схемы {schema_path.name}. Выберите другую папку или переместите этот файл.")
+            existing = [path.name for path in (target, schema_path) if path.exists() and (path == target or self.schema_data is not None)]
+            if existing and QMessageBox.question(
+                self, "Экспорт переменной", f"Перезаписать файлы: {', '.join(existing)}?",
+                QMessageBox.Yes | QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+            variable_text = json.dumps(self.current_data(), ensure_ascii=False, indent=2) + "\n"
+            schema_text = json.dumps(self.schema_data, ensure_ascii=False, indent=2) + "\n" if self.schema_data is not None else None
+            files = {target: variable_text}
+            if schema_text is not None:
+                files[schema_path] = schema_text
+            self.write_export_files(files)
+            QMessageBox.information(self, "Экспорт переменной", f"Переменная экспортирована: {target}")
+        except (OSError, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "Ошибка экспорта", str(exc))
+
+    @staticmethod
+    def write_export_files(files: dict[Path, str]):
+        """Stage both files and restore previous contents if replacement fails."""
+        directory = next(iter(files)).parent
+        temp_path = Path(tempfile.mkdtemp(prefix=".pysm-export-", dir=directory))
+        preserve_backup = False
+        try:
+            staged = []
+            for index, (target, content) in enumerate(files.items()):
+                source = temp_path / f"new-{index}"
+                source.write_text(content, encoding="utf-8")
+                backup = temp_path / f"old-{index}" if target.exists() else None
+                if backup is not None:
+                    shutil.copy2(target, backup)
+                staged.append((target, source, backup))
+            replaced = []
+            try:
+                for target, source, backup in staged:
+                    source.replace(target)
+                    replaced.append((target, backup))
+            except OSError as exc:
+                failures = []
+                for target, backup in reversed(replaced):
+                    try:
+                        if backup is None:
+                            target.unlink()
+                        else:
+                            backup.replace(target)
+                    except OSError as rollback_error:
+                        failures.append(f"{target}: {rollback_error}")
+                if failures:
+                    preserve_backup = True
+                    raise OSError(
+                        f"{exc}; не удалось восстановить: {'; '.join(failures)}. "
+                        f"Резервные копии сохранены в {temp_path}"
+                    ) from exc
+                raise
+        finally:
+            if not preserve_backup:
+                shutil.rmtree(temp_path, ignore_errors=True)
+
+    def import_variable(self):
+        """Validate both files before replacing the in-memory editor draft."""
+        filename, _ = QFileDialog.getOpenFileName(self, "Импорт переменной", "", "Переменные (*.var)")
+        if not filename:
+            return
+        try:
+            path = Path(filename)
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, (dict, list)):
+                raise ValueError("Файл переменной должен содержать JSON-объект или массив.")
+            schema_path = path.with_suffix(".sxema")
+            schema = None
+            if not self.schema_mode and schema_path.exists():
+                schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(schema, dict) or not isinstance(schema.get("fields", {}), dict):
+                    raise ValueError("Файл схемы должен содержать JSON-объект с объектом fields.")
+                fields = schema.setdefault("fields", {})
+                for key, defaults in build_default_schema(self.var_name, data)["fields"].items():
+                    field = fields.setdefault(key, copy.deepcopy(fields.get(key.split(".")[-1], defaults)))
+                    if not isinstance(field, dict):
+                        raise ValueError(f"Свойства поля схемы '{key}' должны быть объектом.")
+                    for name in REQUIRED_SCHEMA_PROPERTIES:
+                        field.setdefault(name, defaults[name])
+            if self.has_changes() and QMessageBox.question(
+                self, "Импорт переменной", "Заменить несохранённые изменения импортированными данными?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+            self.model.beginResetModel()
+            self.model.root = Node("root", data)
+            self.model.endResetModel()
+            self._node_paths = self.variable_nodes()
+            self._node_types = {node: json_type_name(node.value) for node in self._node_paths}
+            self.schema_data = schema
+            if schema is None:
+                self.clear_schema_view()
+            else:
+                self.refresh_schema_view()
+            self.view.expandAll()
+            self.resize_non_value_columns_to_contents()
+            self.adjust_value_column_width()
+            self.update_description_panel(self.view.currentIndex(), QModelIndex())
+            self.mark_dirty()
+        except (OSError, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "Ошибка импорта", str(exc))
 
     def save(self):
         try:
@@ -763,13 +907,17 @@ class JsonEditor(QMainWindow):
     def confirm_discard(self) -> bool:
         if self.saved or not self.has_changes():
             return True
-        reply = QMessageBox.question(
-            self,
+        dialog = QMessageBox(
+            QMessageBox.Question,
             "Есть несохраненные изменения",
             "Закрыть редактор без сохранения?",
-            QMessageBox.Yes | QMessageBox.No,
+            parent=self,
         )
-        return reply == QMessageBox.Yes
+        dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        dialog.button(QMessageBox.Yes).setText("Да")
+        dialog.button(QMessageBox.No).setText("Нет")
+        dialog.setDefaultButton(QMessageBox.No)
+        return dialog.exec() == QMessageBox.Yes
 
     def closeEvent(self, event: QCloseEvent):
         if self.saved or self.force_close:

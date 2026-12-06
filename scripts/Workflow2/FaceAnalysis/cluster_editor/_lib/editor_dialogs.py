@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox, QFormLayout,
     QToolBox, QLineEdit, QWidget, QScrollArea, QMessageBox
 )
-from PySide6.QtGui import QImage, QPixmap, QPainter, QTransform, QWheelEvent, QMouseEvent
+from PySide6.QtGui import QFontMetrics, QImage, QPixmap, QPainter, QTransform, QWheelEvent, QMouseEvent
 from PySide6.QtCore import (
     QObject,
     QRunnable,
@@ -31,7 +31,10 @@ from pysm_lib.pysm_image_cache import (
 )
 
 from .image_requests import face_thumbnail_request
-from .editor_delegates import FACE_PIXMAP_ROLE, FaceItemDelegate
+from .dialog_window_state import bind_dialog_state
+from .dialog_theme import information_block, emphasize, style_primary_button
+from pysm_lib.pysm_theme_api import set_widget_class
+from .editor_delegates import FACE_PIXMAP_ROLE, FaceItemDelegate, ClusterItemDelegate
 
 
 try:
@@ -643,6 +646,179 @@ class EnhanceSettingsDialog(QDialog):
         }
 
 # Остальные классы без изменений
+class ClusterSelectionDialog(QDialog):
+    """Выбор существующего кластера с теми же карточками, что в редакторе."""
+
+    ICON_SIZE_KEY = 'sys_script_settings.claster_editor.icon_size'
+    ICON_SIZE_MIN = 32
+    ICON_SIZE_MAX = 280
+    ICON_SIZE_DEFAULT = 180
+
+    def __init__(self, window, parent=None):
+        super().__init__(parent or window)
+        self.setWindowTitle("Выбор кластера")
+        self.resize(720, 600)
+        bind_dialog_state(self, 'cluster_selection')
+        self.window = window
+        self._channels = set()
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        header = information_block(self, 'clusterSelectionHeader', 'collection_info')
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(12, 8, 12, 8)
+        identity_layout = QVBoxLayout()
+        identity_layout.setSpacing(2)
+        title = QLabel("Выберите ученика", header)
+        emphasize(title, 2)
+        identity_layout.addWidget(title)
+        hint = QLabel("Выберите кластер, которому принадлежит лицо.", header)
+        hint.setWordWrap(True)
+        identity_layout.addWidget(hint)
+        header_layout.addLayout(identity_layout, 1)
+        header_layout.addWidget(QLabel("Размер:", header))
+        self.size_slider = QSlider(Qt.Orientation.Horizontal, header)
+        self.size_slider.setStyleSheet('QSlider { background: transparent; }')
+        self.size_slider.setRange(self.ICON_SIZE_MIN, self.ICON_SIZE_MAX)
+        self.size_slider.setSingleStep(10)
+        self.size_slider.setPageStep(20)
+        self.size_slider.setMaximumWidth(200)
+        self.size_slider.setToolTip("Размер миниатюр лиц")
+        size = self.ICON_SIZE_DEFAULT
+        if IS_MANAGED_RUN and pysm_context:
+            try:
+                saved = pysm_context.get_structured(self.ICON_SIZE_KEY)
+                if isinstance(saved, int) and not isinstance(saved, bool) and self.ICON_SIZE_MIN <= saved <= self.ICON_SIZE_MAX:
+                    size = saved
+            except Exception as exc:
+                logger.warning("Не удалось восстановить размер миниатюр: %s", exc)
+        self.size_slider.setValue(size)
+        header_layout.addWidget(self.size_slider)
+        self.size_label = QLabel(str(size), header)
+        header_layout.addWidget(self.size_label)
+        layout.addWidget(header)
+        search = QLineEdit(self)
+        search.setPlaceholderText("Поиск по имени или ID ученика…")
+        layout.addWidget(search)
+        self.list_widget = QListWidget(self)
+        self.list_widget.setViewMode(QListWidget.ViewMode.IconMode)
+        self.list_widget.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.list_widget.setSpacing(10)
+        self.cluster_delegate = ClusterItemDelegate(self.list_widget, preview_size=size)
+        self.cluster_delegate.title_font_size = 10
+        self.cluster_delegate.show_count = False
+        self.cluster_delegate.two_line_name = True
+        self.cluster_delegate.min_label_width = 100
+        self.cluster_delegate.horizontal_padding = 8
+        self.cluster_delegate.changed_indicator_inset = 3
+        self.list_widget.setItemDelegate(self.cluster_delegate)
+        self.list_widget.setGridSize(self.cluster_delegate.sizeHint(None, None))
+        self.size_slider.valueChanged.connect(self._set_icon_size)
+        layout.addWidget(self.list_widget)
+        window.image_loader.imageReady.connect(self._cover_ready)
+        clusters = window.data_manager.get_clusters()
+        for row in range(window.cluster_list_widget.count()):
+            source = window.cluster_list_widget.item(row)
+            data = dict(source.data(Qt.ItemDataRole.UserRole) or {})
+            cid = str(data.get('id', ''))
+            if not cid.isdigit() or not data.get('student_id'):
+                continue
+            label = data.get('name', '')
+            suffix = f"[{data['student_id']}]"
+            label = label[:-len(suffix)].rstrip() if label.endswith(suffix) else label
+            roster = getattr(window.data_manager, 'student_roster', None)
+            student = roster.get(data['student_id']) if roster else None
+            if student:
+                surname, first_name = student.surname, student.name
+            else:
+                prefix, separator, remainder = label.partition('-')
+                label = remainder if separator and prefix.isdigit() else label
+                surname, _, first_name = label.partition(' ')
+            data['display_name'] = f'{int(cid):02d}-{surname}\n{first_name}'
+            # Миниатюра основного списка — снимок целиком; не показываем её
+            # даже временно, пока загружается лицо для этого диалога.
+            data['pixmap'] = QPixmap()
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, data)
+            item.setToolTip(f'{surname} {first_name}'.strip())
+            self.list_widget.addItem(item)
+            faces = clusters.get(cid, [])
+            if faces and faces[0].filename and len(faces[0].bbox) == 4:
+                task = {"full_path": window._get_image_path(faces[0].filename),
+                        "target_size": (self.ICON_SIZE_MAX, self.ICON_SIZE_MAX), "variant": "cluster_editor.cluster_selection_face.v1",
+                        "bbox": faces[0].bbox, "crop_padding": 0.4}
+                request_data = window._gallery_request_for_task(task)
+                if request_data:
+                    channel = ("cluster-selection", id(self), cid)
+                    self._channels.add(channel)
+                    window.image_loader.request(request_data[0], channel=channel, persist=True, disk_format="PNG")
+        self._set_icon_size(size)
+        search.textChanged.connect(self._filter)
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self.accept())
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Назначить")
+        style_primary_button(buttons.button(QDialogButtonBox.StandardButton.Ok))
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+        self.list_widget.currentItemChanged.connect(
+            lambda item, _previous: buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(item is not None)
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _set_icon_size(self, size):
+        """Обновляет сетку карточек без повторной загрузки миниатюр."""
+        self.size_label.setText(str(size))
+        self.cluster_delegate.preview_size = size
+        font = self.list_widget.font()
+        font.setPointSize(self.cluster_delegate.title_font_size)
+        metrics = QFontMetrics(font)
+        self.cluster_delegate.name_height_override = max(40, metrics.lineSpacing() * 2 + 4)
+        self.list_widget.setGridSize(self.cluster_delegate.sizeHint(None, None))
+        self.list_widget.doItemsLayout()
+        self.list_widget.viewport().update()
+
+    def _filter(self, value):
+        query = value.strip().casefold()
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            item.setHidden(query not in item.data(Qt.ItemDataRole.UserRole)['name'].casefold())
+        if self.list_widget.currentItem() and self.list_widget.currentItem().isHidden():
+            self.list_widget.setCurrentItem(None)
+
+    @Slot(object)
+    def _cover_ready(self, result):
+        if result.channel not in self._channels:
+            return
+        self._channels.discard(result.channel)
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if str(data['id']) == result.channel[2]:
+                data['pixmap'] = QPixmap.fromImage(result.image)
+                item.setData(Qt.ItemDataRole.UserRole, data)
+                break
+
+    def selected_cluster(self):
+        item = self.list_widget.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item and not item.isHidden() else None
+
+    def done(self, result):
+        if IS_MANAGED_RUN and pysm_context:
+            try:
+                pysm_context.set_structured(self.ICON_SIZE_KEY, self.size_slider.value())
+            except Exception as exc:
+                logger.warning("Не удалось сохранить размер миниатюр: %s", exc)
+        for channel in self._channels:
+            self.window.image_loader.cancel(channel)
+        self._channels.clear()
+        try:
+            self.window.image_loader.imageReady.disconnect(self._cover_ready)
+        except (RuntimeError, TypeError):
+            pass
+        super().done(result)
+
+
 class StudentSelectionDialog(QDialog):
     """Поиск и выбор записи ученика без свободного ввода личности."""
 
@@ -650,6 +826,7 @@ class StudentSelectionDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Выбор ученика")
         self.resize(520, 480)
+        bind_dialog_state(self, 'student_selection')
         self._students = list(students)
         self._selected_student_id: Optional[str] = None
 
@@ -752,14 +929,34 @@ class FaceSelectorDialog(QDialog):
         self.setWindowTitle("Выбор лица")
         self.setMinimumSize(600, 400)
         self.layout = QVBoxLayout(self)
-        if instruction_text: final_text = f"Файл: <b>{image_path.name}</b><br><br>{instruction_text}"
-        else: final_text = (f"На изображении <b>{image_path.name}</b> обнаружено несколько лиц.<br>"
-                          "Выберите, какое из них соответствует целевому кластеру:")
-        info_lbl = QLabel(final_text)
+        self.layout.setSpacing(8)
+        header = information_block(self, 'faceSelectorHeader', 'collection_info')
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(12, 8, 12, 8)
+        header_layout.setSpacing(2)
+        header_layout.addWidget(QLabel("Файл", header))
+        filename_label = QLabel(image_path.name, header)
+        filename_label.setTextFormat(Qt.TextFormat.PlainText)
+        filename_label.setWordWrap(True)
+        emphasize(filename_label, 2)
+        header_layout.addWidget(filename_label)
+        self.layout.addWidget(header)
+
+        instruction = information_block(self, 'faceSelectorInstruction', 'status_skipped')
+        instruction_layout = QVBoxLayout(instruction)
+        instruction_layout.setContentsMargins(12, 8, 12, 8)
+        instruction_layout.setSpacing(2)
+        title = QLabel("Выберите лицо", instruction)
+        emphasize(title, 1)
+        instruction_layout.addWidget(title)
+        final_text = instruction_text or "На фотографии обнаружено несколько лиц. Выберите лицо целевого кластера."
+        info_lbl = QLabel(final_text, instruction)
         info_lbl.setWordWrap(True)
-        info_lbl.setTextFormat(Qt.TextFormat.RichText) 
-        self.layout.addWidget(info_lbl)
+        info_lbl.setTextFormat(Qt.TextFormat.RichText)
+        instruction_layout.addWidget(info_lbl)
+        self.layout.addWidget(instruction)
         self.list_widget = QListWidget()
+        set_widget_class(self.list_widget, 'face-panel')
         self.list_widget.setViewMode(QListWidget.ViewMode.IconMode)
         self.list_widget.setIconSize(QSize(150, 150))
         self.list_widget.setGridSize(QSize(170, 210))
@@ -770,8 +967,10 @@ class FaceSelectorDialog(QDialog):
         self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.layout.addWidget(self.list_widget)
         btn_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btn_box.button(QDialogButtonBox.Ok).setText("Назначить")
+        btn_box.button(QDialogButtonBox.Cancel).setText("Отмена")
+        style_primary_button(btn_box.button(QDialogButtonBox.Ok))
         if review_distances is not None:
-            btn_box.button(QDialogButtonBox.Ok).setText("Назначить")
             btn_box.button(QDialogButtonBox.Ok).setEnabled(False)
             btn_box.button(QDialogButtonBox.Cancel).setText("Пропустить фото")
             finish = btn_box.addButton("Завершить проверку", QDialogButtonBox.ButtonRole.ActionRole)

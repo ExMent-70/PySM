@@ -9,6 +9,21 @@ from .base import EditorStrategy, natural_sort_key
 
 logger = logging.getLogger(__name__)
 
+
+def has_assigned_person(record: ImageRecord, cluster_id: str, student_id: str = "",
+                        exclude_index: Optional[int] = None) -> bool:
+    """Проверяет наличие другого лица, уже назначенного тому же ученику."""
+    for index, face in enumerate(record.faces):
+        if index == exclude_index:
+            continue
+        label = face.extra_data.get('matched_portrait_cluster_label')
+        if label is not None and str(label) == str(cluster_id):
+            return True
+        if student_id and face.student_id == student_id:
+            return True
+    return False
+
+
 class MatchesModeStrategy(EditorStrategy):
     @property
     def mode_name(self) -> str:
@@ -42,24 +57,37 @@ class MatchesModeStrategy(EditorStrategy):
                 face.effective_name = cname
                 face.filename = record.filename
                 clusters[cid].append(face)
+        # Ручной кластер не имеет портрета: его представителем служит лицо
+        # на групповой фотографии текущей съёмки.
+        for record in records.values():
+            if record.image_type != 'group':
+                continue
+            for face in record.faces:
+                cid = face.extra_data.get('matched_portrait_cluster_label')
+                if not face.extra_data.get('manual_person_cluster') or cid is None:
+                    continue
+                cid = str(cid)
+                face.effective_name = self.get_name_prefix(cid) + (self.student_label(face.student_id) or f"Cluster {cid}")
+                face.filename = record.filename
+                clusters[cid].append(face)
         return dict(clusters)
 
     def _build_files_cache(self, records: Dict[str, ImageRecord]) -> Dict[str, List[str]]:
         cache = defaultdict(set)
         for filename, record in records.items():
-            is_group_record = (
-                record.face_count > 1
-                or record.image_type == 'group'
-                or not any(face.cluster_label is not None for face in record.faces)
-            )
+            # Внешние эталоны задают кластеры и обложки, но не принадлежат текущей съёмке.
+            if any(face.extra_data.get('is_reference') for face in record.faces):
+                continue
+            is_group_record = record.image_type == 'group'
             if is_group_record:
                 if any(f.extra_data.get('matched_portrait_cluster_label') is None for f in record.faces):
                     cache["error_matches"].add(filename)
             
-            for face in record.faces:
-                lbl = face.extra_data.get('matched_portrait_cluster_label')
-                if lbl is not None:
-                    cache[str(lbl)].add(filename)
+            if is_group_record:
+                for face in record.faces:
+                    lbl = face.extra_data.get('matched_portrait_cluster_label')
+                    if lbl is not None:
+                        cache[str(lbl)].add(filename)
         return {k: sorted(list(v), key=natural_sort_key) for k, v in cache.items()}
 
     def move_images(self, source_id: str, target_id: str, filenames: List[str], 
@@ -72,10 +100,14 @@ class MatchesModeStrategy(EditorStrategy):
             for fname in filenames:
                 record = records.get(fname)
                 if record:
+                    if record.image_type == 'portrait' and record.faces and record.faces[0].cluster_label not in (None, -1):
+                        continue
                     for face in record.faces:
                         if source_id.isdigit():
                              if str(face.extra_data.get('matched_portrait_cluster_label')) == source_id:
                                  face.extra_data['matched_portrait_cluster_label'] = None
+                                 face.extra_data.pop('manual_person_cluster', None)
+                                 face.extra_data.pop('match_distance', None)
                                  face.student_id = None
             return
 
@@ -84,9 +116,16 @@ class MatchesModeStrategy(EditorStrategy):
         
         if new_id_val is None: return
 
+        manual_cluster = any(
+            face.extra_data.get('manual_person_cluster')
+            and str(face.extra_data.get('matched_portrait_cluster_label')) == target_id
+            for record in records.values() for face in record.faces
+        )
         for fname in filenames:
             record = records.get(fname)
             if not record: continue
+            if record.image_type == 'portrait' and record.faces and record.faces[0].cluster_label not in (None, -1):
+                continue
             
             idx = -1
             if face_selection_map and fname in face_selection_map:
@@ -96,9 +135,15 @@ class MatchesModeStrategy(EditorStrategy):
                     if f.extra_data.get('matched_portrait_cluster_label') is None:
                         idx = i; break
             
-            if idx != -1 and idx < len(record.faces):
+            if 0 <= idx < len(record.faces):
+                if has_assigned_person(record, target_id, target_student_id or '', idx):
+                    continue
                 face = record.faces[idx]
                 face.extra_data['matched_portrait_cluster_label'] = new_id_val
+                if manual_cluster:
+                    face.extra_data['manual_person_cluster'] = True
+                else:
+                    face.extra_data.pop('manual_person_cluster', None)
                 face.student_id = target_student_id
                 face.extra_data.pop('matched_child_name', None)
                 face.extra_data['match_distance'] = 0.0
@@ -133,6 +178,8 @@ class MatchesModeStrategy(EditorStrategy):
             group_photos_data = list()
             for fname in files:
                 rec = records[fname]
+                if rec.image_type == 'portrait' and rec.faces and rec.faces[0].cluster_label is not None:
+                    continue
                 min_dist = 0.0
                 for f in rec.faces:
                     lbl = f.extra_data.get('matched_portrait_cluster_label')
@@ -159,11 +206,7 @@ class MatchesModeStrategy(EditorStrategy):
         unmatched_files = list()
         total_errors = 0
         for filename, record in records.items():
-            is_group_record = (
-                record.face_count > 1
-                or record.image_type == 'group'
-                or not any(face.cluster_label is not None for face in record.faces)
-            )
+            is_group_record = record.image_type == 'group'
             if is_group_record:
                 unmatched_faces = list()
                 for i, face in enumerate(record.faces):

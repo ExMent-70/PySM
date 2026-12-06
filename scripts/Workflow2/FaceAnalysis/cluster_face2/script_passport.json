@@ -58,7 +58,7 @@
       "type": "int",
       "description": "[Cleaning/Face] Мин. размер кластера.",
       "required": false,
-      "default": 3
+      "default": "10"
     },
     "a_algorithm": {
       "type": "choice",

@@ -1,15 +1,16 @@
 """
 Модуль, содержащий виджет для просмотра изображений (ImageViewer).
-Реализует навигацию по контексту локации и умную подсветку лиц.
+Реализует навигацию по локации, переходы по кластеру «Неопознанные» и подсветку лиц.
 """
+from bisect import bisect_left
 import logging
 import re
 from typing import List, Optional
 
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QGraphicsView,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QGraphicsView,
     QGraphicsScene, QGraphicsPixmapItem, QPushButton, 
-    QGraphicsRectItem, QGraphicsTextItem
+    QGraphicsRectItem, QGraphicsTextItem, QMenu
 )
 from PySide6.QtGui import (
     QPixmap, QWheelEvent, QAction, QKeySequence, QPainter, QTransform,
@@ -17,12 +18,16 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import Qt, QTimer, QEvent, Slot
 
+from pysm_lib.pysm_theme_api import set_widget_class, theme_api
 from pysm_lib.pysm_image_cache import (
     AsyncImageLoader,
     AsyncImageResult,
     ImageRequest,
     QtImageCache,
 )
+
+from .dialog_window_state import bind_dialog_state
+from .strategies.base import natural_sort_key
 
 logger = logging.getLogger(__name__)
 
@@ -70,13 +75,18 @@ class ImageViewer(QDialog):
         target_face_index: Optional[int] = None,
         draw_boxes: bool = True,
         *,
+        allow_face_assignment: bool = True,
+        navigate_unrecognized: bool = False,
         image_cache: QtImageCache,
         image_loader: AsyncImageLoader,
     ):
         super().__init__(parent)
+        self.prev_unrecognized_button = None
+        self.next_unrecognized_button = None
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowMinimizeButtonHint)
         
         self.data_manager = data_manager
+        self.allow_face_assignment = allow_face_assignment
         self.target_face_index = target_face_index
         self.draw_boxes = draw_boxes # Флаг отрисовки рамок
         self.image_cache = image_cache
@@ -91,7 +101,8 @@ class ImageViewer(QDialog):
         self.setMinimumSize(900, 700)
 
         self._build_navigation_list(start_filename)
-        self._init_ui()
+        self._init_ui(navigate_unrecognized)
+        bind_dialog_state(self, "image_viewer")
         self.image_loader.imageReady.connect(self._on_image_ready)
         self._load_image()
 
@@ -119,7 +130,7 @@ class ImageViewer(QDialog):
             self.filenames.insert(0, start_filename)
             self.current_index = 0
 
-    def _init_ui(self):
+    def _init_ui(self, navigate_unrecognized: bool):
         main_layout = QVBoxLayout(self)
 
         # Сцена и View
@@ -148,8 +159,14 @@ class ImageViewer(QDialog):
         bottom_layout = QHBoxLayout()
         bottom_layout.addWidget(self.nav_label)
         bottom_layout.addStretch()
+        if navigate_unrecognized:
+            self.prev_unrecognized_button = self._create_unrecognized_button("<", forward=False)
+            self.next_unrecognized_button = self._create_unrecognized_button(">", forward=True)
+            bottom_layout.addWidget(self.prev_unrecognized_button)
         bottom_layout.addWidget(self.prev_button)
         bottom_layout.addWidget(self.next_button)
+        if self.next_unrecognized_button is not None:
+            bottom_layout.addWidget(self.next_unrecognized_button)
         bottom_layout.addStretch()
         bottom_layout.addWidget(self.filename_label)
 
@@ -162,7 +179,80 @@ class ImageViewer(QDialog):
         close_action = QAction(self); close_action.setShortcut(QKeySequence(Qt.Key.Key_Escape)); close_action.triggered.connect(self.reject)
         self.addActions([prev_action, next_action, close_action])
 
+    def _create_unrecognized_button(self, text: str, *, forward: bool) -> QPushButton:
+        """Создаёт навигационную кнопку с акцентом danger из активной темы."""
+        button = QPushButton(text)
+        direction = "Следующее" if forward else "Предыдущее"
+        description = f"{direction} фото в кластере «Неопознанные»"
+        button.setToolTip(description)
+        button.setAccessibleName(description)
+        button.clicked.connect(lambda: self._show_unrecognized_image(forward=forward))
+        set_widget_class(button, "danger")
+        # Используем цвета текущей темы и там, где класс danger не определён.
+        rules = [("disabled", "status_skipped")]
+        stylesheet = QApplication.instance().styleSheet()
+        if 'class~="danger"' not in stylesheet and "class~='danger'" not in stylesheet:
+            rules.append(("enabled", "status_error"))
+        qss = []
+        for state, theme_key in rules:
+            style = theme_api.get_parsed_style(theme_key)
+            colors = {key: style[key] for key in ("background-color", "color") if key in style}
+            if state == "disabled" and "background-color" in colors:
+                colors["border-color"] = colors["background-color"]
+            if colors:
+                declarations = "; ".join(f"{key}: {value}" for key, value in colors.items())
+                qss.append(f"QPushButton:{state} {{ {declarations}; }}")
+        if qss:
+            button.setStyleSheet(" ".join(qss))
+        return button
+
+    def _unrecognized_neighbors(self) -> tuple[Optional[str], Optional[str]]:
+        """Берёт актуальный список служебного кластера, не учитывая фильтры галереи."""
+        current_fname = self.filenames[self.current_index]
+        # Стратегия matches уже отсортировала кластер по натуральному ключу.
+        files = self.data_manager.get_files_for_cluster({}, "error_matches")
+        try:
+            position = files.index(current_fname)
+        except ValueError:
+            # Если текущее фото не в кластере, ищем соседей по его имени.
+            position = next_position = bisect_left(
+                files, natural_sort_key(current_fname), key=natural_sort_key,
+            )
+        else:
+            next_position = position + 1
+        previous = files[position - 1] if position > 0 else None
+        following = files[next_position] if next_position < len(files) else None
+        return previous, following
+
+    def _update_unrecognized_buttons(self) -> None:
+        if self.prev_unrecognized_button is not None:
+            previous, following = self._unrecognized_neighbors()
+            self.prev_unrecognized_button.setEnabled(previous is not None)
+            self.next_unrecognized_button.setEnabled(following is not None)
+
+    def _show_unrecognized_image(self, *, forward: bool) -> None:
+        """Переходит к соседнему снимку из кластера и восстанавливает контекст его локации."""
+        previous, following = self._unrecognized_neighbors()
+        filename = following if forward else previous
+        if filename is None:
+            self._update_unrecognized_buttons()
+            return
+        # После перехода в другую локацию обычные кнопки листают снимки новой локации.
+        self._build_navigation_list(filename)
+        self.target_face_index = None
+        self._load_image()
+        self.fit_in_view()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            # Назначения из вложенных диалогов могут изменить состав кластера.
+            self._update_unrecognized_buttons()
+
     def eventFilter(self, source, event):
+        if source is self.view.viewport() and event.type() == QEvent.Type.ContextMenu:
+            if self._show_face_context_menu(event):
+                return True
         if source in (self.view, self.view.viewport()) and event.type() == QEvent.Type.Wheel:
             self._zoom_with_wheel(event)
             return True
@@ -173,6 +263,49 @@ class ImageViewer(QDialog):
                 self.fit_in_view()
             return True 
         return super().eventFilter(source, event)
+
+    def _face_index_at(self, point):
+        """Находит видимую рамку в координатах сцены, включая её внутренность."""
+        if not self.draw_boxes or not self.filenames:
+            return None
+        record = self.data_manager.records.get(self.filenames[self.current_index])
+        if not record:
+            return None
+        hits = []
+        for index, face in enumerate(record.faces):
+            if self.target_face_index is not None and index != self.target_face_index:
+                continue
+            if len(face.bbox) != 4:
+                continue
+            x1, x2 = sorted((face.bbox[0], face.bbox[2]))
+            y1, y2 = sorted((face.bbox[1], face.bbox[3]))
+            if x1 <= point.x() <= x2 and y1 <= point.y() <= y2:
+                hits.append(((x2 - x1) * (y2 - y1), index))
+        return min(hits)[1] if hits else None
+
+    def _show_face_context_menu(self, event):
+        if not self.allow_face_assignment:
+            return False
+        window = self.parent()
+        if (not window or getattr(window, 'mode', None) != 'matches'
+                or getattr(window, 'data_manager', None) is not self.data_manager
+                or not hasattr(window, 'menu_manager')):
+            return False
+        index = self._face_index_at(self.view.mapToScene(event.pos()))
+        if index is None:
+            return False
+        filename = self.filenames[self.current_index]
+        record = self.data_manager.records.get(filename)
+        face = record.faces[index]
+        if (record.image_type != 'group' or face.is_trash
+                or face.extra_data.get('matched_portrait_cluster_label') is not None):
+            return False
+        menu = QMenu(self)
+        menu.addAction("Назначить лицу кластер…").triggered.connect(
+            lambda: window.menu_manager.assign_face_to_cluster(filename, index, face, parent=self)
+        )
+        menu.exec(event.globalPos())
+        return True
 
     def _draw_bounding_box(
         self, bbox: List[float], is_recognized: bool,
@@ -246,6 +379,12 @@ class ImageViewer(QDialog):
         self.scene.clear()
         self.pixmap_item = QGraphicsPixmapItem()
         self.scene.addItem(self.pixmap_item)
+        self.nav_label.setText(f"Фото {self.current_index + 1} из {len(self.filenames)}")
+        self.filename_label.setText(current_fname)
+        self.prev_button.setEnabled(self.current_index > 0)
+        self.next_button.setEnabled(self.current_index < len(self.filenames) - 1)
+        self._update_unrecognized_buttons()
+
         source_size = self.image_cache.source_size(path)
         if source_size[0] <= 0 or source_size[1] <= 0:
             logger.warning(f"Не удалось прочитать размер изображения: {path}")
@@ -261,11 +400,6 @@ class ImageViewer(QDialog):
             channel=self._image_channel,
             persist=False,
         )
-        self.nav_label.setText(f"Фото {self.current_index + 1} из {len(self.filenames)}")
-        self.filename_label.setText(current_fname)
-
-        self.prev_button.setEnabled(self.current_index > 0)
-        self.next_button.setEnabled(self.current_index < len(self.filenames) - 1)
 
     @Slot(object)
     def _on_image_ready(self, result: AsyncImageResult) -> None:

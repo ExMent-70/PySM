@@ -205,6 +205,7 @@ class ImageRecord:
     
     image_type: str = "portrait"
     original_image_type: str = "portrait"
+    image_type_override: Optional[str] = None
     
     face_count: int = 0
     
@@ -257,6 +258,10 @@ class ImageRecord:
                 f"но faces содержит {len(parsed_faces)} записей."
             )
         face_count = len(parsed_faces)
+        image_type_override = data.get("image_type")
+        if image_type_override is not None and image_type_override not in ('portrait', 'group'):
+            raise ValueError(f"{filename}: некорректный image_type {image_type_override!r}.")
+        image_type = image_type_override or ('portrait' if face_count == 1 else 'group')
         raw_shape = data.get("original_shape")
         if not isinstance(raw_shape, (list, tuple)) or len(raw_shape) < 2:
             raise ValueError(f"{filename}: некорректный original_shape {raw_shape!r}.")
@@ -286,7 +291,8 @@ class ImageRecord:
             original_shape=(original_height, original_width),
             face_count=face_count,
             removed_faces=parsed_removed,
-            image_type='portrait' if face_count == 1 else 'group'
+            image_type=image_type,
+            image_type_override=image_type_override,
         )
         instance.original_location_cluster = instance.location_cluster
         instance.original_location_name = instance.location_name
@@ -304,4 +310,6 @@ class ImageRecord:
         }
         if self.removed_faces:
             res["removed_faces"] = [face.to_dict() for face in self.removed_faces]
+        if self.image_type_override is not None:
+            res["image_type"] = self.image_type_override
         return res

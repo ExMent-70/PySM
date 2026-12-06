@@ -1,4 +1,4 @@
-"""Wheel zoom must not also scroll the image in the graphics view."""
+"""Проверки навигации, масштабирования и рамок в просмотрщике."""
 
 import os
 from pathlib import Path
@@ -7,6 +7,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -14,11 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGraphicsView, QGraphicsScene, QGraphicsRectItem, QGraphicsTextItem
+from PySide6.QtWidgets import (
+    QApplication, QGraphicsView, QGraphicsScene, QGraphicsRectItem, QGraphicsTextItem,
+    QListWidget, QListWidgetItem, QWidget,
+)
 
-from run_cluster_editor import ImageViewer
+from run_cluster_editor import ImageViewer, MainWindow
 from _lib.data_models import Face, ImageRecord
 from _lib.editor_viewer import _label_style
+from _lib.strategies.matches import MatchesModeStrategy
 from pysm_lib.pysm_image_cache import AsyncImageLoader, QtImageCache
 
 
@@ -26,6 +31,101 @@ class ViewerZoomTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def _open_for_navigation(self, *, mode="matches", from_faces=True):
+        window = QWidget()
+        window.mode = mode
+        window.active_cluster_id = "0"
+        window.image_list_widget = QListWidget(window)
+        window.image_cache = Mock()
+        window.image_cache.source_size.return_value = (100, 100)
+        window.image_loader = Mock()
+        self.addCleanup(window.close)
+        strategy = MatchesModeStrategy()
+        records = {}
+        for number, location, recognized in [
+            (1, 3, False), (2, 3, True), (3, 3, True),
+            (10, 7, False), (11, 7, True), (12, 7, False),
+        ]:
+            filename = f"photo{number}.jpg"
+            face = Face([10, 10, 20, 20])
+            if recognized:
+                face.extra_data["matched_portrait_cluster_label"] = 0
+            records[filename] = ImageRecord(
+                filename, [face], (100, 100), location_cluster=location,
+                image_type="group", face_count=1,
+            )
+        window.data_manager = SimpleNamespace(
+            records=records,
+            working_dir=Path("."),
+            get_files_for_cluster=Mock(side_effect=lambda _, cid: strategy.get_files_for_cluster(cid, records)),
+        )
+        photo = QListWidgetItem(window.image_list_widget)
+        photo.setData(Qt.ItemDataRole.UserRole, {"filename": "photo2.jpg"})
+        window.image_list_widget.setCurrentItem(photo)
+        face_item = QListWidgetItem()
+        face_item.setData(Qt.ItemDataRole.UserRole, 0)
+        opened = []
+        with patch.object(ImageViewer, "exec", new=lambda viewer: opened.append(viewer)):
+            if from_faces:
+                MainWindow._on_face_item_double_clicked(window, face_item)
+            else:
+                MainWindow._open_image_viewer(window, photo)
+        viewer, = opened
+        self.addCleanup(viewer.reject)
+        return viewer, strategy
+
+    def test_matches_face_viewer_can_mix_unrecognized_and_location_navigation(self):
+        viewer, _ = self._open_for_navigation()
+        self.assertEqual(viewer.prev_unrecognized_button.text(), "<")
+        self.assertEqual(viewer.next_unrecognized_button.text(), ">")
+        self.assertEqual(viewer.prev_unrecognized_button.property("class"), "danger")
+        self.assertEqual(viewer.next_unrecognized_button.property("class"), "danger")
+        viewer.data_manager.get_files_for_cluster.assert_called_with({}, "error_matches")
+
+        for button, expected in (
+            (viewer.prev_unrecognized_button, "photo1.jpg"),
+            (viewer.next_button, "photo2.jpg"),
+            (viewer.next_button, "photo3.jpg"),
+            (viewer.next_unrecognized_button, "photo10.jpg"),
+            (viewer.next_button, "photo11.jpg"),
+            (viewer.next_unrecognized_button, "photo12.jpg"),
+            (viewer.prev_unrecognized_button, "photo10.jpg"),
+            (viewer.prev_unrecognized_button, "photo1.jpg"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertTrue(button.isEnabled())
+                button.click()
+                self.assertEqual(viewer.filename_label.text(), expected)
+                if expected == "photo12.jpg":
+                    self.assertFalse(viewer.next_unrecognized_button.isEnabled())
+                if expected == "photo1.jpg":
+                    self.assertFalse(viewer.prev_unrecognized_button.isEnabled())
+        self.assertIsNone(viewer.target_face_index)
+
+    def test_unrecognized_buttons_follow_changes_to_cluster(self):
+        viewer, strategy = self._open_for_navigation()
+        self.assertTrue(viewer.next_unrecognized_button.isEnabled())
+        viewer.data_manager.records["photo10.jpg"].faces[0].extra_data["matched_portrait_cluster_label"] = 0
+        strategy.invalidate_cache()
+        viewer.next_unrecognized_button.click()
+        self.assertEqual(viewer.filename_label.text(), "photo12.jpg")
+        viewer.data_manager.records["photo1.jpg"].faces[0].extra_data["matched_portrait_cluster_label"] = 0
+        strategy.invalidate_cache()
+        viewer._load_image()
+        self.assertFalse(viewer.prev_unrecognized_button.isEnabled())
+        self.assertFalse(viewer.next_unrecognized_button.isEnabled())
+        self.assertTrue(viewer.prev_button.isEnabled())
+
+    def test_galleries_and_other_modes_keep_only_location_buttons(self):
+        for mode, from_faces in (("matches", False), ("face", True)):
+            with self.subTest(mode=mode, from_faces=from_faces):
+                viewer, _ = self._open_for_navigation(mode=mode, from_faces=from_faces)
+                self.assertIsNone(viewer.prev_unrecognized_button)
+                self.assertIsNone(viewer.next_unrecognized_button)
+                viewer.data_manager.get_files_for_cluster.assert_not_called()
+                viewer.next_button.click()
+                self.assertEqual(viewer.filename_label.text(), "photo3.jpg")
 
     def test_face_labels_fit_and_align_with_visible_frame_edge(self):
         for width in (2, 15, 40, 200):

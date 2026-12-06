@@ -1,36 +1,20 @@
 """Coordinate background face search and explicit, main-thread assignments."""
 
 from collections import OrderedDict
-import html
 import logging
 from threading import Event
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 from PySide6.QtWidgets import QDialog, QMessageBox, QProgressDialog
 
-from .editor_dialogs import FaceSelectorDialog
+from .editor_viewer import ImageViewer
 from .similar_faces import FaceEmbeddingIndex, SearchCancelled, face_address
+from .similar_faces_dialog import SimilarFacesDialog
+from .strategies.matches import has_assigned_person
 
 
 logger = logging.getLogger(__name__)
 DEFAULT_SIMILARITY_DISTANCE = 0.30
-
-
-def russian_question(parent, title: str, text: str) -> int:
-    """Use Russian button captions even without a Qt translation catalog."""
-
-    dialog = QMessageBox(parent)
-    dialog.setIcon(QMessageBox.Icon.Question)
-    dialog.setWindowTitle(title)
-    dialog.setText(text)
-    dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    dialog.button(QMessageBox.StandardButton.Yes).setText("Да")
-    dialog.button(QMessageBox.StandardButton.No).setText("Нет")
-    dialog.setDefaultButton(QMessageBox.StandardButton.No)
-    try:
-        return dialog.exec()
-    finally:
-        dialog.deleteLater()
 
 
 class SimilarFacesWorker(QObject):
@@ -64,6 +48,7 @@ class SimilarFacesController(QObject):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
+        self.dialog_parent = window
         self.thread = None
         self.worker = None
         self.busy = False
@@ -89,7 +74,7 @@ class SimilarFacesController(QObject):
         self.window.status_bar.setValue(0)
         self.window.status_bar.setFormat(text)
 
-    def start(self, target_id: str, seeds: dict[str, int]) -> None:
+    def start(self, target_id: str, seeds: dict[str, int], dialog_parent=None) -> None:
         """Snapshot current faces after the original manual batch has committed."""
 
         if self.busy or not seeds:
@@ -108,10 +93,9 @@ class SimilarFacesController(QObject):
             for fname, record in manager.records.items():
                 if fname in seeds or any(f.extra_data.get("is_reference") for f in record.faces):
                     continue
-                is_group = (
-                    record.face_count > 1 or record.image_type == "group"
-                    or not any(f.cluster_label is not None for f in record.faces)
-                )
+                if has_assigned_person(record, target_id, target.get("student_id") or ""):
+                    continue
+                is_group = record.image_type == "group"
                 if not is_group:
                     continue
                 for position, face in enumerate(record.faces):
@@ -128,6 +112,7 @@ class SimilarFacesController(QObject):
             return
         self.busy = True
         self.manager = manager
+        self.dialog_parent = dialog_parent or w
         self.target_id = target_id
         self.student_id = target["student_id"]
         self.target_name = target["name"]
@@ -135,7 +120,7 @@ class SimilarFacesController(QObject):
         self.cancel = Event()
         self.result = None
         self.progress_dialog = QProgressDialog(
-            "Поиск похожих неопознанных лиц…", "Отмена", 0, 100, w
+            "Поиск похожих неопознанных лиц…", "Отмена", 0, 100, self.dialog_parent
         )
         self.progress_dialog.setWindowTitle("Поиск похожих лиц")
         self.progress_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
@@ -202,7 +187,7 @@ class SimilarFacesController(QObject):
         if self.window.data_manager is not self.manager:
             return None
         record = self.manager.records.get(address.filename)
-        if record is None or not 0 <= address.position < len(record.faces):
+        if record is None or record.image_type != "group" or not 0 <= address.position < len(record.faces):
             return None
         face = record.faces[address.position]
         if (
@@ -214,57 +199,67 @@ class SimilarFacesController(QObject):
         return face
 
     def _review(self, hits, skipped: int) -> None:
-        """Confirm one face per photograph without recursively extending samples."""
+        """Пакетно проверяет кандидатов и повторно проверяет состояние перед назначением."""
 
         w = self.window
         groups = OrderedDict()
         for hit in hits:
-            if self._current_face(hit.address) is not None:
+            record = self.manager.records.get(hit.address.filename)
+            if (record is not None and self._current_face(hit.address) is not None
+                    and not has_assigned_person(record, self.target_id, self.student_id)):
                 groups.setdefault(hit.address.filename, []).append(hit)
         note = f" Пропущено лиц без корректного эмбеддинга: {skipped}." if skipped else ""
         if not groups:
             self._status("Похожих неопознанных лиц не найдено." + note)
             return
-        reply = russian_question(
-            w, "Похожие лица",
-            f"Найдены похожие неопознанные лица на {len(groups)} фотографиях.\n"
-            f"Проверить их для назначения кластеру «{self.target_name}»?" + note,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-        assigned = 0
-        for number, (filename, group) in enumerate(groups.items(), start=1):
-            if self.cancel.is_set() or w.data_manager is not self.manager:
-                break
-            group = [hit for hit in group if self._current_face(hit.address) is not None]
-            if not group:
-                continue
+        entries = []
+        missing_photos = 0
+        for filename, group in groups.items():
             path = w._get_image_path(filename)
             if not path.is_file():
+                missing_photos += 1
                 continue
-            instruction = (
-                f"Фото {number} из {len(groups)}. Кто на фото — "
-                f"<b>{html.escape(self.target_name)}</b>?<br>"
-                "Показаны похожие неопознанные лица. Подтвердите выбор."
-            )
             record = self.manager.records[filename]
-            if any(str(f.extra_data.get("matched_portrait_cluster_label")) == self.target_id for f in record.faces):
-                instruction += "<br><b>На фото уже есть лицо целевого кластера.</b>"
-            dialog = FaceSelectorDialog(
-                path, [self._current_face(hit.address) for hit in group], w, instruction,
-                image_cache=w.image_cache, image_loader=w.image_loader,
-                review_distances=[hit.distance for hit in group],
-            )
-            outcome = dialog.exec()
-            selected = dialog.get_selected_index()
-            dialog.deleteLater()
-            if outcome == FaceSelectorDialog.FINISH_REVIEW:
+            height, width = record.original_shape
+            for hit in group:
+                face = self._current_face(hit.address)
+                if face is not None:
+                    entries.append((hit, face, path, (width, height)))
+        if not entries:
+            self._status("Нет доступных фотографий для проверки." + note)
+            return
+
+        def preview(hit):
+            if self._current_face(hit.address) is None:
+                return
+            viewer = ImageViewer(self.manager, hit.address.filename, parent=w,
+                                 target_face_index=hit.address.position,
+                                 allow_face_assignment=False,
+                                 image_cache=w.image_cache, image_loader=w.image_loader)
+            viewer.exec()
+
+        notes = []
+        if skipped:
+            notes.append(f"Пропущено лиц без корректного эмбеддинга: {skipped}.")
+        if missing_photos:
+            notes.append(f"Не найдены файлы фотографий: {missing_photos}.")
+        dialog = SimilarFacesDialog(entries, self.target_name, self.dialog_parent, image_cache=w.image_cache,
+                                    image_loader=w.image_loader, preview_callback=preview,
+                                    info_note=" ".join(notes))
+        outcome = dialog.exec()
+        selected_hits = dialog.selected_hits() if outcome == QDialog.DialogCode.Accepted else []
+        dialog.deleteLater()
+        if outcome != QDialog.DialogCode.Accepted:
+            self._status("Пакетная проверка отменена. Ручное назначение сохранено в памяти." + note)
+            return
+        assigned = 0
+        processed = set()
+        for hit in selected_hits:
+            if self.cancel.is_set() or w.data_manager is not self.manager:
                 break
-            if outcome != QDialog.DialogCode.Accepted:
+            filename = hit.address.filename
+            if filename in processed:
                 continue
-            if not 0 <= selected < len(group):
-                continue
-            hit = group[selected]
             target = w._get_cluster_item_data_by_id(self.target_id)
             if (
                 not target or target.get("student_id") != self.student_id
@@ -272,33 +267,21 @@ class SimilarFacesController(QObject):
             ):
                 continue
             record = self.manager.records[filename]
-            if any(str(f.extra_data.get("matched_portrait_cluster_label")) == self.target_id for f in record.faces):
-                if russian_question(
-                    w, "Повторное назначение",
-                    f"Фотография: {filename}\n"
-                    f"Ученик (целевой кластер): {self.target_name}\n\n"
-                    "На этой фотографии другое лицо уже назначено этому ученику.\n"
-                    "Вы собираетесь назначить ему ещё и выбранное лицо.\n\n"
-                    "«Да» — добавить назначение. Несколько разных лиц на фото будут\n"
-                    "отмечены как один и тот же ученик.\n"
-                    "«Нет» — пропустить выбранное лицо, оставив его неопознанным.\n\n"
-                    "Существующее назначение сохранится в обоих случаях.\n"
-                    "Если оно ошибочно, его нужно исправить отдельно.\n\n"
-                    "Назначить выбранное лицо этому же ученику?",
-                ) != QMessageBox.StandardButton.Yes:
-                    continue
+            if has_assigned_person(record, self.target_id, self.student_id):
+                continue
             if self.cancel.is_set() or self._current_face(hit.address) is None:
                 break
             self.manager.assign_manual_match(
                 filename, self.target_id, self.student_id, hit.address.position
             )
+            processed.add(filename)
             assigned += 1
         w._refresh_left_panel()
         if w.active_cluster_id:
             w._render_gallery(w.active_cluster_id, preserve_state=True)
         QMessageBox.information(
             w, "Проверка похожих лиц",
-            f"Найдено фотографий: {len(groups)}. Назначено: {assigned}.\n"
-            f"Осталось без назначения: {len(groups) - assigned}.\n"
+            f"Выбрано фотографий: {len(selected_hits)}. Назначено: {assigned}.\n"
+            f"Пропущено при проверке: {len(selected_hits) - assigned}.\n"
             "Для записи изменений на диск нажмите «Сохранить»." + note,
         )

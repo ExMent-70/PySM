@@ -5,13 +5,16 @@ from __future__ import annotations
 import os
 import unittest
 import copy
+import json
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 from typing import Any, Dict, Optional
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QStyleOptionViewItem, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QPushButton, QStyleOptionViewItem, QWidget
 
 from pysm_lib.pysm_context import PySMContext
 from pysm_lib.pysm_json_editor import (
@@ -102,6 +105,130 @@ class JsonEditorApiTests(unittest.TestCase):
 
         self.assertIsNotNone(schema)
         self.assertEqual(schema["fields"]["name"]["label"], "Название")
+
+    def test_export_and_import_use_drafts_and_preserve_schema(self) -> None:
+        context = make_context()
+        before = copy.deepcopy(context._raw_context_data_cache)
+        editor = create_json_editor("project", context=context)
+        name = next(n for n in editor.model.root.children if n.key == "name")
+        name.value = "Черновик"
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("pysm_lib.gui.json_editor.window.QFileDialog.getExistingDirectory", return_value=directory), patch.object(QMessageBox, "information"):
+                editor.export_variable()
+            variable_path = Path(directory) / "project.var"
+            schema_path = Path(directory) / "project.sxema"
+            self.assertEqual(json.loads(variable_path.read_text(encoding="utf-8"))["name"], "Черновик")
+            self.assertIn("name", json.loads(schema_path.read_text(encoding="utf-8"))["fields"])
+            other = create_json_editor("project", context=context)
+            with patch("pysm_lib.gui.json_editor.window.QFileDialog.getOpenFileName", return_value=(str(variable_path), "")):
+                other.import_variable()
+            self.assertEqual(other.current_data()["name"], "Черновик")
+            self.assertIsNotNone(other.schema_data)
+            self.assertEqual(context._raw_context_data_cache, before)
+            other.save()
+            self.assertEqual(context.get("project")["name"], "Черновик")
+
+    def test_import_without_schema_removes_it_only_on_save(self) -> None:
+        context = make_context()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.var"
+            path.write_text('{"new": 1}', encoding="utf-8")
+            editor = create_json_editor("project", context=context)
+            with patch("pysm_lib.gui.json_editor.window.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                editor.import_variable()
+            self.assertIsNone(editor.schema_data)
+            self.assertEqual(editor.tabs.count(), 1)
+            self.assertTrue(context.exists("project__schema"))
+            with patch.object(QMessageBox, "exec", return_value=QMessageBox.Yes):
+                editor.cancel()
+            self.assertTrue(context.exists("project__schema"))
+            self.assertEqual(context.get("project")["name"], "Album")
+            editor = create_json_editor("project", context=context)
+            with patch("pysm_lib.gui.json_editor.window.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                editor.import_variable()
+            editor.save()
+            self.assertEqual(context.get("project"), {"new": 1})
+            self.assertFalse(context.exists("project__schema"))
+
+    def test_import_resizes_key_column_for_nested_names(self) -> None:
+        context = make_context()
+        context.set("project", {})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        editor.show()
+        self.app.processEvents()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.var"
+            data = {"claster_face": {"face_mode": {"min_claster_size": 10, "sim_threshold": 0.4}}}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with patch("pysm_lib.gui.json_editor.window.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                editor.import_variable()
+            self.app.processEvents()
+        self.assertEqual(editor.current_data(), data)
+        self.assertGreaterEqual(editor.view.columnWidth(0), editor.view.sizeHintForColumn(0))
+
+    def test_invalid_import_does_not_change_draft(self) -> None:
+        editor = create_json_editor("project", context=make_context())
+        before = copy.deepcopy(editor.current_data()), copy.deepcopy(editor.schema_data)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.var"
+            path.write_text('{"new": 1}', encoding="utf-8")
+            path.with_suffix(".sxema").write_text('{broken', encoding="utf-8")
+            with patch("pysm_lib.gui.json_editor.window.QFileDialog.getOpenFileName", return_value=(str(path), "")), patch.object(QMessageBox, "critical") as error:
+                editor.import_variable()
+            error.assert_called_once()
+        self.assertEqual((editor.current_data(), editor.schema_data), before)
+
+    def test_context_menu_available_on_empty_table(self) -> None:
+        context = make_context()
+        context.set("project", {})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        menu = QMenu(editor)
+        editor.add_variable_actions(menu)
+        labels = [action.text() for action in menu.actions()]
+        self.assertTrue(all(not action.icon().isNull() for action in menu.actions()))
+        self.assertIn("Экспортировать переменную...", labels)
+        self.assertIn("Импортировать переменную...", labels)
+        self.assertIn("Создать схему", labels)
+        editor.create_default_schema()
+        menu = QMenu(editor)
+        editor.add_variable_actions(menu)
+        labels = [action.text() for action in menu.actions()]
+        self.assertIn("Удалить схему", labels)
+        self.assertFalse(menu.actions()[-1].icon().isNull())
+
+    def test_export_without_schema_does_not_leave_stale_schema(self) -> None:
+        context = make_context()
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        with tempfile.TemporaryDirectory() as directory:
+            schema_path = Path(directory) / "project.sxema"
+            schema_path.write_text("{}", encoding="utf-8")
+            with patch("pysm_lib.gui.json_editor.window.QFileDialog.getExistingDirectory", return_value=directory), patch.object(QMessageBox, "critical") as error:
+                editor.export_variable()
+            error.assert_called_once()
+            self.assertFalse((Path(directory) / "project.var").exists())
+            self.assertEqual(schema_path.read_text(encoding="utf-8"), "{}")
+
+    def test_export_restores_existing_files_if_second_write_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            variable = Path(directory) / "project.var"
+            schema = Path(directory) / "project.sxema"
+            variable.write_text("old variable", encoding="utf-8")
+            schema.write_text("old schema", encoding="utf-8")
+            replace = Path.replace
+
+            def fail_second(source, target):
+                if source.name == "new-1":
+                    raise OSError("simulated failure")
+                return replace(source, target)
+
+            with patch.object(Path, "replace", fail_second):
+                with self.assertRaisesRegex(OSError, "simulated failure"):
+                    JsonEditor.write_export_files({variable: "new variable", schema: "new schema"})
+            self.assertEqual(variable.read_text(encoding="utf-8"), "old variable")
+            self.assertEqual(schema.read_text(encoding="utf-8"), "old schema")
 
     def test_description_link_copies_full_variable_path(self) -> None:
         editor = create_json_editor("project.settings", context=make_context())
@@ -212,6 +339,20 @@ class JsonEditorApiTests(unittest.TestCase):
         self.assertFalse(result.saved)
         self.assertEqual(context.get("project")["name"], "Album")
 
+    def test_discard_confirmation_has_russian_buttons(self) -> None:
+        editor = create_json_editor("project", context=make_context())
+        editor.model.insert_child(editor.model.root, "new", "value")
+        labels = []
+
+        def choose_no():
+            dialog = QApplication.activeModalWidget()
+            labels.extend([dialog.button(QMessageBox.Yes).text(), dialog.button(QMessageBox.No).text()])
+            dialog.button(QMessageBox.No).click()
+
+        QTimer.singleShot(0, choose_no)
+        self.assertFalse(editor.confirm_discard())
+        self.assertEqual(labels, ["Да", "Нет"])
+
     def test_schema_creation_and_cancel_do_not_write_context(self) -> None:
         context = make_context()
         context.remove("project__schema")
@@ -220,7 +361,7 @@ class JsonEditorApiTests(unittest.TestCase):
         editor.create_default_schema()
         self.assertEqual(editor.tabs.count(), 2)
         self.assertEqual(context._raw_context_data_cache, before)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+        with patch.object(QMessageBox, "exec", return_value=QMessageBox.Yes):
             editor.cancel()
         self.assertEqual(context._raw_context_data_cache, before)
 
@@ -232,7 +373,7 @@ class JsonEditorApiTests(unittest.TestCase):
         editor.save()
         self.assertTrue(context.exists("project__schema"))
         editor = create_json_editor("project", context=context)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes), patch.object(QMessageBox, "exec", return_value=QMessageBox.Yes):
             editor.toggle_schema()
             self.assertTrue(context.exists("project__schema"))
             editor.cancel()

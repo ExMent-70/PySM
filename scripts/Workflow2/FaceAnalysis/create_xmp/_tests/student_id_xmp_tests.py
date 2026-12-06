@@ -1,4 +1,4 @@
-"""Синтетические проверки XMP-контракта student_id."""
+"""Синтетические проверки типа фотографии и XMP-контракта student_id."""
 
 from __future__ import annotations
 
@@ -422,6 +422,76 @@ class XmpIdentityTests(unittest.TestCase):
             self.assertTrue(transmission is not None and not transmission.text)
             caption = xml_root.find(".//photoshop:CaptionWriter", NS)
             self.assertEqual(caption.text, "Keep me")
+
+
+class XmpPhotoTypeTests(unittest.TestCase):
+    def test_one_face_group_replaces_portrait_metadata_in_both_modes(self):
+        for scan_folder_mode in (False, True):
+            with self.subTest(scan_folder_mode=scan_folder_mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                roster = load_student_roster(write_roster(root))
+                image_path = root / ("export_270001.psd" if scan_folder_mode else "IMG_270001.jpg")
+                if scan_folder_mode:
+                    image_path.touch()
+                output = image_path.with_suffix(".xmp")
+                face = {"student_id": "A7K3-S001", "emotion_faceonnx": "Happy"}
+                record = {"faces": [face]}
+                faces_data = {"IMG_270001.jpg": record}
+
+                def export():
+                    run_xmp_creation(
+                        faces_data, {}, root, "Session", 1, None,
+                        False, scan_folder_mode, False, roster,
+                    )
+                    return ET.parse(output).getroot()
+
+                legacy = export()
+                self.assertEqual(legacy.findtext(".//Iptc4xmpCore:IntellectualGenre", namespaces=NS), "portrait")
+                self.assertIn("PySM_EMOTION_Happy", bag_values(legacy, "dc:subject"))
+                self.assertEqual(legacy.findtext(".//photoshop:TransmissionReference", namespaces=NS), "Иванов Иван")
+
+                record.update(image_type="group", face_count=1)
+                face["matched_portrait_cluster_label"] = 0
+                group = export()
+                self.assertEqual(group.findtext(".//Iptc4xmpCore:IntellectualGenre", namespaces=NS), "group_photo")
+                for field in ("dc:subject", "lightroom:hierarchicalSubject"):
+                    keywords = bag_values(group, field)
+                    self.assertIn("PySM_GENRE_group_photo", keywords)
+                    self.assertNotIn("PySM_GENRE_portrait", keywords)
+                    self.assertNotIn("PySM_EMOTION_Happy", keywords)
+                    self.assertIn("PySM_PERSON_Иванов Иван", keywords)
+                codes = bag_values(group, "Iptc4xmpCore:SubjectCode")
+                self.assertIn("F0_genre:group_photo", codes)
+                self.assertNotIn("F0_genre:portrait", codes)
+                self.assertIn("F0:A7K3-S001", codes)
+                self.assertEqual(group.findtext(".//photoshop:TransmissionReference", namespaces=NS), "")
+
+    def test_explicit_portrait_takes_priority_over_face_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = [
+                (root / "portrait.xmp", "portrait.jpg", {
+                    "image_type": "portrait", "face_count": 2, "faces": [{}, {}],
+                }, "portrait.jpg"),
+                (root / "legacy.xmp", "legacy.jpg", {
+                    "image_type": None, "face_count": 2, "faces": [{}, {}],
+                }, "legacy.jpg"),
+            ]
+            self.assertEqual(validate_xmp_tasks(tasks, None), [PhotoType.PORTRAIT, PhotoType.GROUP])
+
+    def test_invalid_saved_type_is_reported_before_any_xmp_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            faces_data = {
+                "valid.jpg": {"image_type": "group", "faces": [{}]},
+                "invalid.jpg": {"image_type": "group_photo", "faces": [{}]},
+            }
+            with self.assertRaisesRegex(ValueError, r"invalid\.jpg: некорректный image_type"):
+                run_xmp_creation(
+                    faces_data, {}, root, "Session", 1, None,
+                    False, False, False, None,
+                )
+            self.assertEqual(list(root.glob("*.xmp")), [])
 
 
 class PreflightTests(unittest.TestCase):

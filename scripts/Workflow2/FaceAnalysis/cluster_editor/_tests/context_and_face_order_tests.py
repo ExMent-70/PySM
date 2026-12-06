@@ -27,6 +27,24 @@ def _face(matched_cluster: int | None) -> Face:
 
 
 class LocationContextContractTests(unittest.TestCase):
+    def test_filter_settings_use_structured_key_and_keep_other_mode_threshold(self):
+        context = SimpleNamespace(get_structured=mock.Mock(return_value={'similarity_distance': 0.24}),
+                                  set_structured=mock.Mock(), set=mock.Mock())
+        window = SimpleNamespace(
+            filter_manager=SimpleNamespace(capture_settings=lambda: {'filter_gender': 'male'}),
+            win_state_var_name='', _stop_loader=mock.Mock(), _cancel_cluster_cover_requests=mock.Mock(),
+            image_pipeline=SimpleNamespace(shutdown=mock.Mock()), _log_final_report=mock.Mock(),
+        )
+        event = SimpleNamespace(accept=mock.Mock())
+        with mock.patch.object(run_cluster_editor, 'IS_MANAGED_RUN', True), \
+             mock.patch.object(run_cluster_editor, 'pysm_context', context):
+            MainWindow._finalize_close(window, event)
+        context.get_structured.assert_called_once_with('sys_script_settings.claster_editor.filters', {})
+        context.set_structured.assert_called_once_with('sys_script_settings.claster_editor.filters',
+            {'similarity_distance': 0.24, 'filter_gender': 'male'})
+        context.set.assert_not_called()
+        event.accept.assert_called_once()
+
     def test_location_context_is_saved_with_structured_dot_key(self) -> None:
         window = MainWindow.__new__(MainWindow)
         window.mode = "location"
@@ -54,6 +72,21 @@ class LocationContextContractTests(unittest.TestCase):
 
 
 class FacePanelOrderTests(unittest.TestCase):
+    def test_group_face_info_uses_match_instead_of_old_portrait_cluster(self):
+        face = Face([0, 0, 10, 10], cluster_label=9,
+                    extra_data={'matched_portrait_cluster_label': 2, 'match_distance': 0.12})
+        photo_item = SimpleNamespace(data=lambda _: {'filename': 'photo.jpg'})
+        window = SimpleNamespace(
+            mode='matches', image_list_widget=SimpleNamespace(currentItem=lambda: photo_item),
+            data_manager=SimpleNamespace(records={'photo.jpg': SimpleNamespace(faces=[face], image_type='group')},
+                                         student_name=lambda _: ''),
+            face_info_viewer=SimpleNamespace(setHtml=mock.Mock()),
+        )
+        MainWindow._on_face_item_clicked(window, SimpleNamespace(data=lambda _: 0))
+        html = window.face_info_viewer.setHtml.call_args.args[0]
+        self.assertIn('<b>Cluster ID:</b></td><td>2</td>', html)
+        self.assertIn('0.1200', html)
+
     def test_error_matches_cluster_shows_unrecognized_faces_first(self) -> None:
         window = MainWindow.__new__(MainWindow)
         window.mode = "matches"

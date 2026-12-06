@@ -66,6 +66,7 @@ try:
     from _lib.editor_dialogs import EnhanceSettingsDialog, FaceSelectorDialog, ask_save_changes
     from _lib.data_manager import ClusterDataManager
     from _lib.strategies.base import natural_sort_key
+    from _lib.strategies.matches import has_assigned_person
     from _lib.editor_ui import EditorUIBuilder
     from _lib.editor_filters import GalleryFilterManager
     from _lib.editor_menus import EditorMenuManager
@@ -83,6 +84,7 @@ except ImportError as e:
     sys.exit(1)
 
 logger = logging.getLogger(__name__)
+FILTER_SETTINGS_CONTEXT_KEY = "sys_script_settings.claster_editor.filters"
 
 
 def _safe_folder_name(value: str, fallback: str) -> str:
@@ -213,6 +215,11 @@ class MainWindow(QMainWindow):
         
         EditorUIBuilder.build_ui(self)
         self.filter_manager.bind_ui()
+        if IS_MANAGED_RUN and pysm_context:
+            try:
+                self.filter_manager.restore_settings(pysm_context.get_structured(FILTER_SETTINGS_CONTEXT_KEY))
+            except Exception as exc:
+                logger.warning("Не удалось восстановить настройки фильтров: %s", exc)
         self.export_controller = ExportController(self)
         self.export_controller.progress_updated.connect(self.status_bar.setValue)
         self.export_controller.finished.connect(self._on_export_finished)
@@ -271,8 +278,7 @@ class MainWindow(QMainWindow):
         candidate, new_json_path = pending
         if not success:
             QMessageBox.critical(self, "Ошибка смены сессии", message)
-            if self.active_cluster_id:
-                self._render_gallery(self.active_cluster_id, preserve_state=True)
+            self._render_gallery(self.active_cluster_id, preserve_state=True)
             return
 
         self._adopt_working_session(candidate, new_json_path)
@@ -421,20 +427,25 @@ class MainWindow(QMainWindow):
             
             self._add_cluster_item(cid, name, faces, is_special=(cid in["trash", "error_matches", "group"]))
 
+        self._on_search_text_changed(self.search_bar.text())
+
         # --- ВОССТАНОВЛЕНИЕ ВЫДЕЛЕНИЯ ---
         found = False
         if active_id:
             for i in range(self.cluster_list_widget.count()):
                 item = self.cluster_list_widget.item(i)
-                if item.data(Qt.ItemDataRole.UserRole)["id"] == active_id:
+                if not item.isHidden() and item.data(Qt.ItemDataRole.UserRole)["id"] == active_id:
                     self.cluster_list_widget.setCurrentItem(item)
                     found = True
                     break
                     
         # Если кластер исчез (мы перетащили из него последнюю фотографию)
-        if not found and self.cluster_list_widget.count() > 0:
-            self.cluster_list_widget.setCurrentRow(0)
-            new_item = self.cluster_list_widget.currentItem()
+        visible_item = next((self.cluster_list_widget.item(i)
+                             for i in range(self.cluster_list_widget.count())
+                             if not self.cluster_list_widget.item(i).isHidden()), None)
+        if not found and visible_item:
+            self.cluster_list_widget.setCurrentItem(visible_item)
+            new_item = visible_item
             if new_item:
                 selected_id = new_item.data(Qt.ItemDataRole.UserRole)["id"]
                 if self._defer_initial_gallery:
@@ -442,12 +453,14 @@ class MainWindow(QMainWindow):
                     self.active_cluster_id = None
                 else:
                     self.active_cluster_id = selected_id
+                    self.filter_manager.update_summary()
                     self._render_gallery(self.active_cluster_id) # Отрисовываем новый кластер
         elif not found:
             self.active_cluster_id = None
-            self.image_list_widget.clear()
-            self.gallery_label.setText("Галерея")
-            self.filter_result_label.setText("Результат: —")
+            self._pending_initial_cluster_id = None
+            self._defer_initial_gallery = False
+            self.filter_manager.update_summary()
+            self._render_gallery(None)
 
         # --- Снимаем блокировку сигналов ---
         self.cluster_list_widget.blockSignals(False)
@@ -467,6 +480,7 @@ class MainWindow(QMainWindow):
                 self.cluster_list_widget.setCurrentItem(item)
                 self.cluster_list_widget.blockSignals(False)
                 self.active_cluster_id = cluster_id
+                self.filter_manager.update_summary()
                 self._render_gallery(cluster_id)
                 return
 
@@ -513,7 +527,10 @@ class MainWindow(QMainWindow):
                 "target_size": (PREVIEW_SIZE, PREVIEW_SIZE),
                 "variant": "cluster_editor.cluster_cover.v1",
             }
-            if self.mode == 'cleaning' and best_face:
+            if self.mode == 'matches' and faces and faces[0].extra_data.get('manual_person_cluster'):
+                task["bbox"] = faces[0].bbox
+                task["crop_padding"] = 0.4
+            elif self.mode == 'cleaning' and best_face:
                 task["bbox"] = best_face.bbox
                 task["crop_padding"] = 0.4
             self._request_cluster_cover(item, cid, task)
@@ -557,6 +574,7 @@ class MainWindow(QMainWindow):
             fname,
             parent=self,
             target_face_index=target_idx,
+            navigate_unrecognized=self.mode == 'matches',
             image_cache=self.image_cache,
             image_loader=self.image_loader,
         ).exec()
@@ -616,9 +634,16 @@ class MainWindow(QMainWindow):
                 return
             else:
                 # Assign to target (Назначение соответствия)
+                duplicate_files = []
                 for fname in filenames:
                     record = self.data_manager.records.get(fname)
                     if not record: continue
+                    if (record.image_type == 'portrait' and record.faces
+                            and record.faces[0].cluster_label not in (None, -1)):
+                        continue
+                    if has_assigned_person(record, target_id, target_name):
+                        duplicate_files.append(fname)
+                        continue
                     
                     # Собираем кандидатов (индекс, лицо)
                     candidates =[]
@@ -658,6 +683,17 @@ class MainWindow(QMainWindow):
                     if idx != -1:
                         face_selection[fname] = idx
                         valid_files.append(fname)
+
+                if duplicate_files:
+                    names = "\n".join(duplicate_files[:8])
+                    if len(duplicate_files) > 8:
+                        names += f"\n… и ещё {len(duplicate_files) - 8}"
+                    QMessageBox.information(
+                        self, "Назначение невозможно",
+                        f"На следующих фотографиях ученик «{target_display_name}» уже назначен:\n"
+                        f"{names}\n\nНазначить ему второе лицо на той же фотографии нельзя. "
+                        "Прежние назначения сохранены; эти фотографии пропущены.",
+                    )
 
         # 2. Cleaning Mode
         elif self.mode == 'cleaning':
@@ -772,9 +808,7 @@ class MainWindow(QMainWindow):
         if checked and self.btn_filter_album_photos.isChecked():
             self.btn_filter_album_photos.setChecked(False)
         self._reload_selected_photo_numbers(checked)
-
-        if self.active_cluster_id is not None:
-            self._render_gallery(self.active_cluster_id)
+        self._render_gallery(self.active_cluster_id)
 
     def _reload_selected_photo_numbers(self, checked: bool) -> None:
         """Обновляет данные фильтра для текущей папки анализа."""
@@ -813,8 +847,7 @@ class MainWindow(QMainWindow):
         if checked and self.btn_filter_selected_photos.isChecked():
             self.btn_filter_selected_photos.setChecked(False)
         self._reload_album_photo_numbers(checked)
-        if self.active_cluster_id is not None:
-            self._render_gallery(self.active_cluster_id)
+        self._render_gallery(self.active_cluster_id)
 
     def _reload_album_photo_numbers(self, checked: bool) -> None:
         self.album_photo_numbers = None
@@ -844,22 +877,20 @@ class MainWindow(QMainWindow):
 
     @Slot(QListWidgetItem, QListWidgetItem)
     def _on_cluster_selected(self, current: QListWidgetItem, prev: QListWidgetItem):
-        if not current:
-            self._stop_loader()
-            self.image_list_widget.clear()
-            self.gallery_label.setText("Галерея")
-            self.active_cluster_id = None
+        cid = current.data(Qt.ItemDataRole.UserRole)["id"] if current else None
+        if current and self.active_cluster_id == cid:
             return
-
-        cid = current.data(Qt.ItemDataRole.UserRole)["id"]
-        if self.active_cluster_id == cid: return
-
-        self._stop_loader()
+        if self._pending_initial_cluster_id is not None:
+            self._pending_initial_cluster_id = None
+            self._defer_initial_gallery = False
         self.active_cluster_id = cid
         self.filter_manager.update_summary()
         self._render_gallery(cid)
 
-    def _render_gallery(self, cluster_id: str, preserve_state: bool = False):
+    def _render_gallery(self, cluster_id: Optional[str], preserve_state: bool = False):
+        """Начинает сборку галереи; общая область не требует выбранного кластера."""
+        if self._defer_initial_gallery:
+            return
         saved_scroll = 0
         saved_row = 0
         if preserve_state and self.image_list_widget.count() > 0:
@@ -871,8 +902,15 @@ class MainWindow(QMainWindow):
                 saved_row = max(0, self.image_list_widget.currentRow())
 
         self._stop_loader()
-        cdata = self._get_cluster_item_data_by_id(cluster_id)
-        if not cdata:
+        self.image_list_widget.clear()
+        self.gallery_items_map.clear()
+
+        all_clusters = self.filter_cluster_scope.currentData() == "all"
+        cdata = self._get_cluster_item_data_by_id(cluster_id) if cluster_id is not None else None
+        if not all_clusters and not cdata:
+            searching = bool(self.search_bar.text().strip())
+            self.gallery_label.setText("Нет подходящих кластеров" if searching else "Галерея")
+            self.filter_result_label.setText("Результат: 0 из 0" if searching else "Результат: —")
             return
 
         has_gallery_filters = self.filter_manager.has_active_filters()
@@ -884,11 +922,6 @@ class MainWindow(QMainWindow):
         has_selection_filter = active_numbers is not None
         has_filters = has_gallery_filters or has_selection_filter
 
-        self.image_list_widget.clear()
-        self.gallery_items_map.clear()
-
-        filenames = self.data_manager.get_files_for_cluster(dict(), cluster_id)
-        all_clusters = self.filter_cluster_scope.currentData() == "all"
         if all_clusters:
             cluster_ids = set(self.data_manager.get_clusters()) | {"group", "trash", "error_matches", "-1"}
             filenames = sorted(
@@ -896,7 +929,9 @@ class MainWindow(QMainWindow):
                  for name in self.data_manager.get_files_for_cluster(dict(), cid)},
                 key=natural_sort_key,
             )
-            cdata = dict(cdata, name="Все кластеры", count=len(filenames))
+            cdata = {"name": "Все кластеры", "count": len(filenames)}
+        else:
+            filenames = self.data_manager.get_files_for_cluster(dict(), cluster_id)
         if not filenames:
             self.gallery_label.setText(f"Галерея: {cdata['name']} (0 фото)")
             self.filter_result_label.setText("Результат: 0 из 0")
@@ -1444,11 +1479,14 @@ class MainWindow(QMainWindow):
         )
         target_size = (icon_extent, icon_extent)
 
-        face_entries = self._ordered_face_panel_entries(record.faces)
+        face_entries = self._ordered_face_panel_entries(record.faces, record.image_type == 'portrait')
         for display_index, (face_index, face) in enumerate(face_entries, start=1):
             border_color = None
             if self.mode == 'matches':
-                matched_id = face.extra_data.get('matched_portrait_cluster_label')
+                matched_id = (face.cluster_label if record.image_type == 'portrait'
+                              else face.extra_data.get('matched_portrait_cluster_label'))
+                if matched_id == -1:
+                    matched_id = None
                 if matched_id is None:
                     status_text = "Не опознан"
                     border_color = "#ff3232"
@@ -1502,7 +1540,7 @@ class MainWindow(QMainWindow):
             self.face_details_widget.setCurrentItem(first_face_item)
             self._on_face_item_clicked(first_face_item)
 
-    def _ordered_face_panel_entries(self, faces):
+    def _ordered_face_panel_entries(self, faces, is_portrait=False):
         """Возвращает лица в порядке панели, сохраняя их исходные индексы."""
 
         entries = list(enumerate(faces))
@@ -1511,7 +1549,10 @@ class MainWindow(QMainWindow):
 
         def sort_key(entry):
             original_index, face = entry
-            matched_id = face.extra_data.get("matched_portrait_cluster_label")
+            matched_id = (face.cluster_label if is_portrait
+                          else face.extra_data.get("matched_portrait_cluster_label"))
+            if matched_id == -1:
+                matched_id = None
             if self.active_cluster_id == "error_matches":
                 return (0 if matched_id is None else 1, original_index)
             if matched_id is not None and str(matched_id) == str(self.active_cluster_id):
@@ -1524,7 +1565,7 @@ class MainWindow(QMainWindow):
     def _on_face_item_clicked(self, item):
         """
         Отображает информацию о лице.
-        Приоритет: Портрет -> Match -> Пусто. TempID игнорируется.
+        В matches тип фото определяет, показывать портретный кластер или результат сопоставления.
         """
         if not item: return
         
@@ -1545,18 +1586,17 @@ class MainWindow(QMainWindow):
         display_name = self.data_manager.student_name(face.student_id) or "---"
         match_distance = None
 
-        # 1. Если это Портрет (есть cluster_label)
-        if face.cluster_label is not None:
+        # В matches для группового лица нужен результат сопоставления, не старый портретный кластер.
+        if self.mode == 'matches' and record.image_type == 'group':
+            matched_id = face.extra_data.get('matched_portrait_cluster_label')
+            if matched_id is not None:
+                display_cluster_id = str(matched_id)
+                match_distance = face.extra_data.get('match_distance')
+        elif face.cluster_label is not None:
             display_cluster_id = str(face.cluster_label)
-            
-        # 2. Если есть Матч (matched_portrait_cluster_label)
         elif face.extra_data.get('matched_portrait_cluster_label') is not None:
             display_cluster_id = str(face.extra_data.get('matched_portrait_cluster_label'))
             match_distance = face.extra_data.get('match_distance')
-            
-        # 3. Иначе - данные не заполняются (Temp ID игнорируем)
-        else:
-            display_cluster_id = "None"
 
         # Формируем HTML
         html = f"""
@@ -1617,6 +1657,18 @@ class MainWindow(QMainWindow):
             item = self.cluster_list_widget.item(i)
             name = item.data(Qt.ItemDataRole.UserRole)["name"].lower()
             item.setHidden(search not in name)
+        if self.cluster_list_widget.signalsBlocked():
+            return
+        current = self.cluster_list_widget.currentItem()
+        if current and not current.isHidden():
+            return
+        first = next((self.cluster_list_widget.item(i)
+                      for i in range(self.cluster_list_widget.count())
+                      if not self.cluster_list_widget.item(i).isHidden()), None)
+        if first is not current:
+            self.cluster_list_widget.setCurrentItem(first)
+        elif first is None and self.filter_cluster_scope.currentData() != "all":
+            self._render_gallery(None)
 
 
     @Slot(QListWidgetItem)
@@ -1868,6 +1920,14 @@ class MainWindow(QMainWindow):
             self._finalize_close(event)
 
     def _finalize_close(self, event) -> None:
+        if IS_MANAGED_RUN and pysm_context:
+            try:
+                existing = pysm_context.get_structured(FILTER_SETTINGS_CONTEXT_KEY, {})
+                settings = dict(existing) if isinstance(existing, dict) else {}
+                settings.update(self.filter_manager.capture_settings())
+                pysm_context.set_structured(FILTER_SETTINGS_CONTEXT_KEY, settings)
+            except Exception as exc:
+                logger.error("Не удалось сохранить настройки фильтров: %s", exc)
         if IS_MANAGED_RUN and pysm_context and self.win_state_var_name and WindowStateManager:
             try:
                 mode_var_name = f"{self.win_state_var_name}.{self.mode}"

@@ -77,8 +77,6 @@ class ClusterDataManager:
 
             for filename, file_data in data.items():
                 record = ImageRecord.from_dict(filename, file_data)
-                record.image_type = 'portrait' if record.face_count == 1 else 'group'
-                record.original_image_type = record.image_type
 
                 all_faces = record.faces + record.removed_faces
                 for i, face in enumerate(all_faces):
@@ -100,6 +98,26 @@ class ClusterDataManager:
 
         if self.strategy.mode_name == 'matches' and self.reference_dir != self.working_dir:
             self._load_reference_clusters()
+
+        if self.strategy.mode_name == 'matches':
+            portraits = {}
+            portrait_students = {}
+            for record in self.records.values():
+                if record.image_type != 'portrait' or not record.faces:
+                    continue
+                face = record.faces[0]
+                if face.cluster_label is not None and face.cluster_label != -1:
+                    portraits[str(face.cluster_label)] = face.student_id
+                    if face.student_id:
+                        portrait_students[face.student_id] = str(face.cluster_label)
+            for record in self.records.values():
+                for face in record.faces:
+                    if not face.extra_data.get('manual_person_cluster'):
+                        continue
+                    cid = str(face.extra_data.get('matched_portrait_cluster_label'))
+                    if cid in portraits or face.student_id in portrait_students:
+                        return False, (f"Ручной кластер {cid} ({face.student_id}) конфликтует с "
+                                       "эталонными портретными кластерами. Данные не изменены.")
 
         return True, ""
 
@@ -123,7 +141,8 @@ class ClusterDataManager:
                     if filename in self.records: continue 
 
                     record = ImageRecord.from_dict(filename, file_data)
-                    record.image_type = 'portrait'
+                    if record.image_type != 'portrait':
+                        continue
                     
                     for face in record.faces:
                         face.extra_data['is_reference'] = True
@@ -226,9 +245,36 @@ class ClusterDataManager:
     def available_students(self, except_cluster_id: Optional[str] = None) -> tuple[StudentRecord, ...]:
         if not self.student_roster:
             return tuple()
-        return self.student_roster.available(
-            self.assigned_portrait_student_ids(except_cluster_id)
-        )
+        assigned = self.assigned_portrait_student_ids(except_cluster_id)
+        if self.strategy.mode_name == 'matches':
+            assigned.update(face.student_id for cid, faces in self.strategy.get_clusters(self.records).items()
+                            if cid != except_cluster_id for face in faces if face.student_id)
+        return self.student_roster.available(assigned)
+
+    def create_manual_person_cluster(self, filename: str, face_index: int, student_id: str) -> str:
+        """Создаёт кластер без портрета одновременно с назначением первого лица."""
+        if self.strategy.mode_name != 'matches' or not self.student_roster or not self.student_roster.contains(student_id):
+            raise ValueError('Нельзя создать кластер для указанного ученика.')
+        if student_id not in {student.student_id for student in self.available_students()}:
+            raise ValueError('Этому ученику уже назначен кластер.')
+        record = self.records.get(filename)
+        if not record or record.image_type != 'group' or not 0 <= face_index < len(record.faces):
+            raise ValueError('Выбранное лицо больше недоступно.')
+        face = record.faces[face_index]
+        if face.is_trash or face.extra_data.get('matched_portrait_cluster_label') is not None:
+            raise ValueError('Выбранное лицо уже назначено или удалено.')
+        if any(other is not face and other.student_id == student_id for other in record.faces):
+            raise ValueError('На фотографии уже есть лицо этого ученика.')
+        ids = {int(cid) for cid in self.get_clusters() if cid.isdigit()}
+        for item in self.records.values():
+            for other in item.faces:
+                label = other.extra_data.get('matched_portrait_cluster_label')
+                if label is not None and str(label).isdigit():
+                    ids.add(int(label))
+        cid = str(max(ids, default=-1) + 1)
+        self.strategy.move_images('', cid, [filename], self.records, {filename: face_index}, student_id)
+        face.extra_data['manual_person_cluster'] = True
+        return cid
 
     def _ensure_student_can_be_assigned(
         self, student_id: str, except_cluster_id: Optional[str] = None
@@ -274,6 +320,18 @@ class ClusterDataManager:
                 )
 
         if self.strategy.mode_name == "matches":
+            for filename, record in self.records.items():
+                for face in record.faces:
+                    if not face.extra_data.get('manual_person_cluster'):
+                        continue
+                    label = face.extra_data.get('matched_portrait_cluster_label')
+                    if label is None or not str(label).isdigit() or not face.student_id:
+                        raise ValueError(f"{filename}: некорректный ручной кластер лица.")
+                    label = int(label)
+                    previous = cluster_ids.setdefault(label, face.student_id)
+                    other = student_clusters.setdefault(face.student_id, label)
+                    if previous != face.student_id or other != label:
+                        raise ValueError(f"{filename}: ручной кластер конфликтует с другим кластером ученика.")
             for filename, record in self.records.items():
                 is_reference_record = (
                     record.face_count == 1

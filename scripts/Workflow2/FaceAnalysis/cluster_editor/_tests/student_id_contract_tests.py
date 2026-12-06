@@ -135,6 +135,185 @@ class FaceModelTests(unittest.TestCase):
 
 
 class DataManagerTests(unittest.TestCase):
+    def test_face_reclassification_clears_only_affected_face_assignments(self):
+        from _lib.strategies.face import FaceModeStrategy
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster = write_roster(root)
+            def face(index, student, cluster):
+                return {'bbox': [1, 2, 3, 4], 'face_index': index, 'student_id': student,
+                        'matched_portrait_cluster_label': cluster, 'match_distance': 0.2,
+                        'det_score': 0.9}
+            data = {
+                'group.jpg': {'face_count': 2, 'original_shape': [100, 100],
+                              'faces': [face(0, 'A7K3-S001', 0), face(1, 'A7K3-S002', 1)]},
+                'other.jpg': {'face_count': 1, 'image_type': 'group', 'original_shape': [100, 100],
+                              'faces': [face(0, 'A7K3-S001', 0)]},
+                'ref.jpg': {'face_count': 1, 'original_shape': [100, 100],
+                            'faces': [{'bbox': [1, 2, 3, 4], 'cluster_label': 0,
+                                       'student_id': 'A7K3-S001'}]},
+            }
+            path = root / 'info_faces.json'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            manager = ClusterDataManager(root, mode='face', student_list_file=roster)
+            self.assertTrue(manager.load_data()[0])
+            strategy = FaceModeStrategy()
+            strategy.move_images('group', '0', ['group.jpg'], manager.records,
+                                 {'group.jpg': 1}, 'A7K3-S001')
+            record = manager.records['group.jpg']
+            self.assertEqual(record.faces[0].student_id, 'A7K3-S001')
+            self.assertIsNone(record.removed_faces[0].student_id)
+            for item in record.faces + record.removed_faces:
+                self.assertNotIn('matched_portrait_cluster_label', item.extra_data)
+                self.assertNotIn('match_distance', item.extra_data)
+                self.assertEqual(item.extra_data['det_score'], 0.9)
+            self.assertTrue(manager.save_data(), manager.last_error)
+
+            restored = ClusterDataManager(root, mode='face', student_list_file=roster)
+            self.assertTrue(restored.load_data()[0])
+            strategy.move_images('0', 'group', ['group.jpg'], restored.records)
+            self.assertTrue(restored.save_data(), restored.last_error)
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            for item in saved['group.jpg']['faces']:
+                self.assertIsNone(item['student_id'])
+                self.assertIsNone(item['cluster_label'])
+                self.assertNotIn('matched_portrait_cluster_label', item)
+                self.assertNotIn('match_distance', item)
+            self.assertEqual(saved['other.jpg']['faces'][0]['matched_portrait_cluster_label'], 0)
+            self.assertEqual(saved['other.jpg']['faces'][0]['student_id'], 'A7K3-S001')
+
+            matches = ClusterDataManager(root, mode='matches', student_list_file=roster)
+            self.assertTrue(matches.load_data()[0])
+            self.assertTrue(matches.save_data(), matches.last_error)
+            errors = json.loads((root / 'error_matches.json').read_text(encoding='utf-8'))
+            self.assertEqual(next(x for x in errors['unmatched_files'] if x['filename'] == 'group.jpg')['unmatched_count'], 2)
+
+    def test_matches_excludes_unassigned_portraits_and_stale_portrait_matches(self):
+        strategy = MatchesModeStrategy()
+        unassigned = ImageRecord.from_dict('unassigned.jpg', {
+            'face_count': 1, 'image_type': 'portrait', 'original_shape': [100, 100],
+            'faces': [{'bbox': [1, 2, 3, 4]}],
+        })
+        portrait = ImageRecord.from_dict('portrait.jpg', {
+            'face_count': 1, 'image_type': 'portrait', 'original_shape': [100, 100],
+            'faces': [{'bbox': [1, 2, 3, 4], 'cluster_label': 1,
+                       'student_id': 'A7K3-S001', 'matched_portrait_cluster_label': 0}],
+        })
+        records = {'unassigned.jpg': unassigned, 'portrait.jpg': portrait}
+        self.assertEqual(strategy.get_files_for_cluster('error_matches', records), [])
+        self.assertEqual(strategy.get_files_for_cluster('0', records), [])
+        self.assertEqual(strategy.get_files_for_cluster('1', records), [])
+
+    def test_external_reference_is_cluster_cover_not_current_gallery_photo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            working = root / 'working'
+            reference = root / 'reference'
+            working.mkdir()
+            reference.mkdir()
+            roster = write_roster(root)
+            portrait_face = {'bbox': [1, 2, 3, 4], 'cluster_label': 0, 'student_id': 'A7K3-S001'}
+            reference_data = {'reference.jpg': {'face_count': 1, 'original_shape': [100, 100],
+                                                'faces': [portrait_face]}}
+            working_data = {
+                'local.jpg': {'face_count': 1, 'original_shape': [100, 100], 'faces': [portrait_face]},
+                'group.jpg': {'face_count': 1, 'image_type': 'group', 'original_shape': [100, 100],
+                              'faces': [{'bbox': [1, 2, 3, 4], 'student_id': 'A7K3-S001',
+                                         'matched_portrait_cluster_label': 0, 'match_distance': 0.1}]},
+            }
+            (working / 'info_faces.json').write_text(json.dumps(working_data), encoding='utf-8')
+            (reference / 'info_faces.json').write_text(json.dumps(reference_data), encoding='utf-8')
+            manager = ClusterDataManager(working, reference, mode='matches', student_list_file=roster)
+            self.assertTrue(manager.load_data()[0])
+            self.assertIn('reference.jpg', [face.filename for face in manager.get_clusters()['0']])
+            self.assertEqual(manager.get_files_for_cluster({}, '0'), ['group.jpg'])
+            self.assertTrue(manager.save_data(), manager.last_error)
+            saved = json.loads((working / 'info_faces.json').read_text(encoding='utf-8'))
+            self.assertNotIn('reference.jpg', saved)
+            report = json.loads((working / 'matches_portrait_to_group.json').read_text(encoding='utf-8'))
+            self.assertEqual([item['filename'] for item in report['0']['group_photos']], ['group.jpg'])
+
+    def test_matches_gallery_excludes_portraits_and_keeps_group_photos(self):
+        strategy = MatchesModeStrategy()
+        portrait = ImageRecord.from_dict('portrait.jpg', {
+            'face_count': 1, 'original_shape': [100, 100],
+            'faces': [{'bbox': [1, 2, 3, 4], 'cluster_label': 0, 'student_id': 'A7K3-S001'}],
+        })
+        group = ImageRecord.from_dict('group.jpg', {
+            'face_count': 1, 'image_type': 'group', 'original_shape': [100, 100],
+            'faces': [{'bbox': [1, 2, 3, 4], 'student_id': 'A7K3-S001',
+                       'matched_portrait_cluster_label': 0, 'match_distance': 0.1}],
+        })
+        records = {'portrait.jpg': portrait, 'group.jpg': group}
+        self.assertEqual(strategy.get_files_for_cluster('0', records), ['group.jpg'])
+        outputs = strategy.build_save_outputs(records, {'json_path': Path('info_faces.json')})
+        report = outputs[Path('matches_portrait_to_group.json')]['0']['group_photos']
+        self.assertEqual([entry['filename'] for entry in report], ['group.jpg'])
+        strategy.move_images('0', 'error_matches', ['portrait.jpg'], records)
+        self.assertEqual(portrait.faces[0].student_id, 'A7K3-S001')
+
+    def test_manual_group_type_survives_save_and_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster = write_roster(root)
+            path = root / 'info_faces.json'
+            path.write_text(json.dumps({
+                'noise.jpg': {'face_count': 1, 'original_shape': [100, 100],
+                              'faces': [{'bbox': [1, 2, 3, 4], 'cluster_label': -1}]},
+            }), encoding='utf-8')
+            manager = ClusterDataManager(root, mode='face', student_list_file=roster)
+            self.assertTrue(manager.load_data()[0])
+            manager.strategy.move_images('-1', 'group', ['noise.jpg'], manager.records)
+            self.assertIn('group', manager.get_clusters())
+            self.assertTrue(manager.save_data(), manager.last_error)
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['noise.jpg']['image_type'], 'group')
+
+            restored = ClusterDataManager(root, mode='face', student_list_file=roster)
+            self.assertTrue(restored.load_data()[0])
+            self.assertIn('group', restored.get_clusters())
+            self.assertNotIn('-1', restored.get_clusters())
+            self.assertEqual(restored.records['noise.jpg'].face_count, 1)
+
+            matches = ClusterDataManager(root, mode='matches', student_list_file=roster)
+            self.assertTrue(matches.load_data()[0])
+            self.assertIn('noise.jpg', matches.get_files_for_cluster({}, 'error_matches'))
+
+    def test_legacy_type_is_inferred_and_not_persisted_as_manual(self):
+        for count in (1, 2):
+            with self.subTest(count=count):
+                data = {'face_count': count, 'original_shape': [100, 100],
+                        'faces': [{'bbox': [1, 2, 3, 4]} for _ in range(count)]}
+                item = ImageRecord.from_dict('legacy.jpg', data)
+                self.assertEqual(item.image_type, 'portrait' if count == 1 else 'group')
+                self.assertNotIn('image_type', item.to_dict())
+
+    def test_manual_portrait_type_and_removed_faces_survive_round_trip(self):
+        from _lib.strategies.face import FaceModeStrategy
+        item = ImageRecord.from_dict('group.jpg', {
+            'face_count': 2, 'original_shape': [100, 100],
+            'faces': [{'bbox': [1, 2, 3, 4]}, {'bbox': [5, 6, 7, 8]}],
+        })
+        FaceModeStrategy().move_images('group', '0', ['group.jpg'],
+                                       {'group.jpg': item}, {'group.jpg': 1}, 'A7K3-S001')
+        restored = ImageRecord.from_dict('group.jpg', item.to_dict())
+        self.assertEqual(restored.image_type, 'portrait')
+        self.assertEqual(restored.image_type_override, 'portrait')
+        self.assertEqual(len(restored.faces), 1)
+        self.assertEqual(len(restored.removed_faces), 1)
+        self.assertEqual(restored.faces[0].student_id, 'A7K3-S001')
+        FaceModeStrategy().move_images('0', 'group', ['group.jpg'], {'group.jpg': restored})
+        grouped = ImageRecord.from_dict('group.jpg', restored.to_dict())
+        self.assertEqual(grouped.image_type, 'group')
+        self.assertEqual(len(grouped.faces), 2)
+        self.assertEqual(len(grouped.removed_faces), 0)
+
+    def test_rejects_invalid_explicit_type(self):
+        with self.assertRaisesRegex(ValueError, 'image_type'):
+            ImageRecord.from_dict('bad.jpg', {
+                'face_count': 1, 'original_shape': [100, 100],
+                'faces': [{'bbox': [1, 2, 3, 4]}], 'image_type': 'invalid',
+            })
+
     def test_optional_roster_resolves_student_name_in_location_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -241,6 +420,109 @@ class DataManagerTests(unittest.TestCase):
 
 
 class MatchesTests(unittest.TestCase):
+    def test_manual_person_cluster_survives_save_reload_and_assignments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster = write_roster(root)
+            manager = ClusterDataManager(root, mode='matches', student_list_file=roster)
+            portrait = Face([0, 0, 1, 1], cluster_label=0, student_id='A7K3-S001')
+            face = Face([0, 0, 1, 1])
+            second = Face([0, 0, 1, 1])
+            manager.records = {'ref.jpg': record('ref.jpg', portrait),
+                               'a.jpg': record('a.jpg', face, group=True),
+                               'b.jpg': record('b.jpg', second, group=True)}
+            manager.records['a.jpg'].image_type_override = 'group'
+            manager.records['b.jpg'].image_type_override = 'group'
+            cid = manager.create_manual_person_cluster('a.jpg', 0, 'A7K3-S002')
+            self.assertEqual(cid, '1')
+            manager.assign_manual_match('b.jpg', cid, 'A7K3-S002', 0)
+            self.assertTrue(second.extra_data['manual_person_cluster'])
+            self.assertTrue(manager.save_data(), manager.last_error)
+            loaded = ClusterDataManager(root, mode='matches', student_list_file=roster)
+            self.assertTrue(loaded.load_data()[0])
+            self.assertEqual(set(loaded.get_files_for_cluster({}, cid)), {'a.jpg', 'b.jpg'})
+            self.assertEqual(loaded.get_clusters()[cid][0].student_id, 'A7K3-S002')
+            self.assertEqual(loaded.available_students(), ())
+            loaded.unassign_manual_match('a.jpg', cid)
+            self.assertIn(cid, loaded.get_clusters())
+            loaded.unassign_manual_match('b.jpg', cid)
+            self.assertNotIn(cid, loaded.get_clusters())
+
+    def test_cannot_create_second_cluster_for_student(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = ClusterDataManager(root, mode='matches', student_list_file=write_roster(root))
+            manager.records = {'a.jpg': record('a.jpg', Face([0, 0, 1, 1]), group=True),
+                               'b.jpg': record('b.jpg', Face([0, 0, 1, 1]), group=True)}
+            manager.create_manual_person_cluster('a.jpg', 0, 'A7K3-S001')
+            with self.assertRaises(ValueError):
+                manager.create_manual_person_cluster('b.jpg', 0, 'A7K3-S001')
+            self.assertIsNone(manager.records['b.jpg'].faces[0].student_id)
+
+    def test_reference_collision_is_rejected_on_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = ClusterDataManager(root, mode='matches', student_list_file=write_roster(root))
+            manager.records = {'a.jpg': record('a.jpg', Face([0, 0, 1, 1]), group=True)}
+            manager.records['a.jpg'].image_type_override = 'group'
+            manager.create_manual_person_cluster('a.jpg', 0, 'A7K3-S002')
+            self.assertTrue(manager.save_data(), manager.last_error)
+            data = json.loads((root / 'info_faces.json').read_text(encoding='utf-8'))
+            data['ref.jpg'] = record('ref.jpg', Face([0, 0, 1, 1], cluster_label=0,
+                                                     student_id='A7K3-S001')).to_dict()
+            (root / 'info_faces.json').write_text(json.dumps(data), encoding='utf-8')
+            ok, message = manager.load_data()
+            self.assertFalse(ok)
+            self.assertIn('конфликтует', message)
+
+    def test_existing_duplicate_is_preserved_on_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster = write_roster(root)
+            manager = ClusterDataManager(root, mode='matches', student_list_file=roster)
+            first = Face([0, 0, 1, 1], student_id='A7K3-S001',
+                         extra_data={'matched_portrait_cluster_label': 0, 'match_distance': 0.1})
+            second = Face([2, 0, 3, 1], student_id='A7K3-S001',
+                          extra_data={'matched_portrait_cluster_label': 0, 'match_distance': 0.2})
+            ref = Face([0, 0, 1, 1], cluster_label=0, student_id='A7K3-S001')
+            manager.records = {
+                'ref.jpg': record('ref.jpg', ref),
+                'group.jpg': ImageRecord('group.jpg', [first, second], (100, 100),
+                                         image_type='group', face_count=2),
+            }
+            self.assertTrue(manager.save_data(), manager.last_error)
+            saved = json.loads((root / 'info_faces.json').read_text(encoding='utf-8'))
+            self.assertEqual([face['student_id'] for face in saved['group.jpg']['faces']],
+                             ['A7K3-S001', 'A7K3-S001'])
+
+    def test_second_manual_assignment_is_rejected_without_touching_existing_data(self):
+        strategy = MatchesModeStrategy()
+        first = Face([0, 0, 1, 1], student_id='A7K3-S001',
+                     extra_data={'matched_portrait_cluster_label': 0, 'match_distance': 0.12})
+        second = Face([2, 0, 3, 1])
+        other = Face([0, 0, 1, 1])
+        records = {
+            'same.jpg': ImageRecord('same.jpg', [first, second], (100, 100), face_count=2, image_type='group'),
+            'other.jpg': ImageRecord('other.jpg', [other], (100, 100), face_count=1, image_type='group'),
+        }
+        strategy.move_images('error_matches', '0', ['same.jpg', 'other.jpg'], records,
+                             {'same.jpg': 1, 'other.jpg': 0}, 'A7K3-S001')
+        self.assertIsNone(second.student_id)
+        self.assertNotIn('matched_portrait_cluster_label', second.extra_data)
+        self.assertEqual(first.student_id, 'A7K3-S001')
+        self.assertEqual(first.extra_data['match_distance'], 0.12)
+        self.assertEqual(other.student_id, 'A7K3-S001')
+
+    def test_duplicate_student_id_is_blocked_even_with_different_cluster_label(self):
+        strategy = MatchesModeStrategy()
+        first = Face([0, 0, 1, 1], student_id='A7K3-S001',
+                     extra_data={'matched_portrait_cluster_label': 3})
+        second = Face([2, 0, 3, 1])
+        item = ImageRecord('same.jpg', [first, second], (100, 100), face_count=2, image_type='group')
+        strategy.move_images('error_matches', '0', ['same.jpg'], {'same.jpg': item},
+                             {'same.jpg': 1}, 'A7K3-S001')
+        self.assertIsNone(second.student_id)
+
     def test_assignment_and_unassignment_copy_and_clear_student_id(self):
         strategy = MatchesModeStrategy()
         group_face = Face([0, 0, 1, 1])

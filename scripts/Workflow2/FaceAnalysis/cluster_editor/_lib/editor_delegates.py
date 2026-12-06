@@ -21,7 +21,7 @@ from PySide6.QtGui import (
     QPalette, 
     QBrush
 )
-from PySide6.QtCore import Qt, QRect, QSize, QRectF
+from PySide6.QtCore import Qt, QPoint, QRect, QSize, QRectF
 
 # ==============================================================================
 # VISUAL CONFIG (НАСТРОЙКИ ВНЕШНЕГО ВИДА)
@@ -78,8 +78,16 @@ except ImportError:
 class ClusterItemDelegate(QStyledItemDelegate):
     """Делегат для отрисовки карточки кластера в левой панели."""
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: Optional[QWidget] = None, preview_size: int = PREVIEW_SIZE):
         super().__init__(parent)
+        self.preview_size = preview_size
+        self.title_font_size = FONT_SIZE_TITLE
+        self.show_count = True
+        self.two_line_name = False
+        self.min_label_width = 0
+        self.horizontal_padding = ITEM_PADDING
+        self.changed_indicator_inset = 0
+        self.name_height_override = None
         
         changed_styles = theme_api.get_parsed_style("delegate_changed_indicator")
         preview_styles = theme_api.get_parsed_style("delegate_preview_background")
@@ -102,7 +110,7 @@ class ClusterItemDelegate(QStyledItemDelegate):
         if item_data is None:
             item_data = dict()
             
-        cluster_name = item_data.get("name", "N/A")
+        cluster_name = item_data.get("display_name", item_data.get("name", "N/A"))
         count = item_data.get("count", 0)
         pixmap: Optional[QPixmap] = item_data.get("pixmap")
         is_changed = item_data.get("is_changed", False)
@@ -129,14 +137,16 @@ class ClusterItemDelegate(QStyledItemDelegate):
         if is_changed:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(self.changed_indicator_color)
-            painter.drawRect(bg_rect.x(), bg_rect.y(), bg_rect.width(), CHANGED_INDICATOR_H)
+            inset = self.changed_indicator_inset
+            painter.drawRect(bg_rect.x() + inset, bg_rect.y(),
+                             bg_rect.width() - 2 * inset, CHANGED_INDICATOR_H)
 
         # --- Шаг 3: Подложка под миниатюру ---
         preview_bg_rect = QRect(
-            bg_rect.x() + ITEM_PADDING, 
+            bg_rect.x() + (bg_rect.width() - self.preview_size) // 2,
             bg_rect.y() + ITEM_PADDING, 
-            PREVIEW_SIZE, 
-            PREVIEW_SIZE
+            self.preview_size,
+            self.preview_size
         )
         painter.setBrush(self.preview_bg_color)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -144,9 +154,12 @@ class ClusterItemDelegate(QStyledItemDelegate):
 
         # --- Шаг 4: Отрисовка миниатюры ---
         if pixmap and not pixmap.isNull():
-            target_rect = QRect(0, 0, pixmap.width(), pixmap.height())
+            size = pixmap.size()
+            if size.width() > self.preview_size or size.height() > self.preview_size:
+                size = size.scaled(preview_bg_rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            target_rect = QRect(QPoint(0, 0), size)
             target_rect.moveCenter(preview_bg_rect.center())
-            painter.drawPixmap(target_rect, pixmap)
+            painter.drawPixmap(target_rect, pixmap, pixmap.rect())
         else:
             painter.setPen(self.secondary_text_color)
             painter.drawText(preview_bg_rect, Qt.AlignmentFlag.AlignCenter, "No Preview")
@@ -162,29 +175,37 @@ class ClusterItemDelegate(QStyledItemDelegate):
         painter.setPen(text_color)
         font = painter.font()
         font.setBold(False)
-        font.setPointSize(FONT_SIZE_TITLE)
+        font.setPointSize(self.title_font_size)
         painter.setFont(font)
         
         name_rect = QRect(
-            bg_rect.x() + ITEM_PADDING, 
+            bg_rect.x() + (bg_rect.width() - self._content_width()) // 2,
             preview_bg_rect.bottom() + 4, 
-            PREVIEW_SIZE, 
-            TEXT_NAME_HEIGHT
+            self._content_width(),
+            self._name_height()
         )
-        painter.drawText(name_rect, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, cluster_name)
+        if self.two_line_name:
+            lines = cluster_name.split('\n', 1)
+            line_height = painter.fontMetrics().lineSpacing()
+            top = name_rect.center().y() - (line_height * 2) // 2
+            for index, line in enumerate(lines):
+                area = QRect(name_rect.x(), top + index * line_height, name_rect.width(), line_height)
+                text = painter.fontMetrics().elidedText(line, Qt.TextElideMode.ElideRight, area.width())
+                painter.drawText(area, Qt.AlignmentFlag.AlignCenter, text)
+        else:
+            painter.drawText(name_rect, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, cluster_name)
 
         # --- Шаг 6: Отрисовка Счетчика фото ---
-        font.setBold(False)
-        font.setPointSize(FONT_SIZE_COUNT)
-        painter.setFont(font)
-        
-        if not is_selected and not is_hovered:
-            painter.setPen(self.secondary_text_color)
-        else:
-            painter.setPen(text_color)
-            
-        count_rect = QRect(name_rect.bottomLeft(), QSize(PREVIEW_SIZE, TEXT_COUNT_HEIGHT))
-        painter.drawText(count_rect, Qt.AlignmentFlag.AlignCenter, f"Фото: {count}")
+        if self.show_count:
+            font.setBold(False)
+            font.setPointSize(FONT_SIZE_COUNT)
+            painter.setFont(font)
+            if not is_selected and not is_hovered:
+                painter.setPen(self.secondary_text_color)
+            else:
+                painter.setPen(text_color)
+            count_rect = QRect(name_rect.bottomLeft(), QSize(self._content_width(), TEXT_COUNT_HEIGHT))
+            painter.drawText(count_rect, Qt.AlignmentFlag.AlignCenter, f"Фото: {count}")
 
         # --- Шаг 7: Рамка Drag&Drop ---
         widget = option.widget
@@ -202,9 +223,19 @@ class ClusterItemDelegate(QStyledItemDelegate):
         painter.restore()
 
     def sizeHint(self, option, index) -> QSize:
-        width = PREVIEW_SIZE + (ITEM_PADDING * 2)
-        height = PREVIEW_SIZE + (ITEM_PADDING * 2) + TEXT_NAME_HEIGHT + TEXT_COUNT_HEIGHT
+        width = self._content_width() + 2 * self.horizontal_padding
+        height = self.preview_size + (ITEM_PADDING * 2) + self._name_height()
+        if self.show_count:
+            height += TEXT_COUNT_HEIGHT
         return QSize(width, height)
+
+    def _name_height(self) -> int:
+        if self.name_height_override is not None:
+            return self.name_height_override
+        return TEXT_NAME_HEIGHT + (20 if self.preview_size < 160 else 0)
+
+    def _content_width(self) -> int:
+        return max(self.preview_size, self.min_label_width)
 
 
 class FaceItemDelegate(QStyledItemDelegate):

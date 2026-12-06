@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QSplitter, QWidget
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QFrame, QMessageBox, QSplitter, QWidget
 
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
@@ -29,7 +29,6 @@ from run_cluster_editor import MainWindow
 from _lib.data_models import Face, ImageRecord
 from _lib.editor_delegates import FACE_PIXMAP_ROLE
 from _lib.editor_dialogs import EnhanceSettingsDialog, FaceSelectorDialog
-from _lib.editor_delegates import FACE_PIXMAP_ROLE
 from _lib.editor_viewer import ImageViewer
 from pysm_lib.pysm_image_cache import AsyncImageLoader, QtImageCache
 
@@ -49,6 +48,54 @@ class GuiImagePipelineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.context = mock.Mock()
+        self.context.get_structured.return_value = None
+        patcher = mock.patch('run_cluster_editor.pysm_context', self.context)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_restored_search_selects_visible_cluster_and_handles_no_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            working = root / 'Session' / 'Output' / 'Analysis_Test'
+            images = working / 'JPG'
+            images.mkdir(parents=True)
+            image = QImage(100, 100, QImage.Format.Format_RGB32)
+            image.fill(QColor('steelblue'))
+            data = {}
+            for index, name in enumerate(('Альфа', 'Бета')):
+                filename = f'photo_{index:06d}.jpg'
+                self.assertTrue(image.save(str(images / filename)))
+                data[filename] = {'face_count': 1, 'original_shape': [100, 100],
+                                  'location_cluster': index, 'location_name': name,
+                                  'faces': [{'bbox': [5, 5, 90, 90], 'face_index': 0}]}
+            (working / 'info_faces.json').write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+            roster = root / 'class.list'
+            roster.write_text(json.dumps({'list_id': 'A7K3', 'students': [
+                {'student_id': 'A7K3-S001', 'surname': 'Иванов', 'name': 'Иван'}]}), encoding='utf-8')
+            self.context.get_structured.return_value = {'search_bar': 'Бета'}
+            window = MainWindow(working, None, 'location', 1, '', '', roster)
+            window.show()
+            self.assertTrue(_wait_until(lambda: window.data_load_thread is None and window.active_cluster_id is not None))
+            self.assertEqual(window.cluster_list_widget.currentItem().data(Qt.ItemDataRole.UserRole)['name'], 'Бета')
+            self.assertFalse(window.cluster_list_widget.currentItem().isHidden())
+            window.search_bar.setText('Несуществующий')
+            self.assertIsNone(window.cluster_list_widget.currentItem())
+            self.assertIsNone(window.active_cluster_id)
+            self.assertEqual(window.image_list_widget.count(), 0)
+            self.assertEqual(window.gallery_label.text(), 'Нет подходящих кластеров')
+            window._defer_initial_gallery = True
+            window._refresh_left_panel()
+            self.assertFalse(window._defer_initial_gallery)
+            self.assertIsNone(window.active_cluster_id)
+            window.search_bar.clear()
+            self.assertIsNotNone(window.cluster_list_widget.currentItem())
+            self.assertFalse(window.cluster_list_widget.currentItem().isHidden())
+            window.close()
+            self.assertTrue(window.image_loader.wait_for_done(2000))
+            self.app.processEvents()
 
     def test_startup_and_face_panel_use_async_shared_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -321,8 +368,20 @@ class GuiImagePipelineTests(unittest.TestCase):
             window.filter_filename.setText("000002")
             self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
             self.assertEqual(window.image_list_widget.item(0).data(Qt.ItemDataRole.UserRole)["filename"], "photo_000002.jpg")
+            window.search_bar.setText("нет такого кластера")
+            self.assertIsNone(window.active_cluster_id)
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
+            window.filter_filename.clear()
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 2))
             window.btn_reset_filters.click()
             self.assertEqual(window.filter_cluster_scope.currentData(), "current")
+            self.assertEqual(window.image_list_widget.count(), 0)
+            self.assertEqual(window.gallery_label.text(), "Нет подходящих кластеров")
+            window.filter_cluster_scope.setCurrentIndex(window.filter_cluster_scope.findData("all"))
+            self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 2))
+            self.assertIsNone(window.cluster_list_widget.currentItem())
+            window.btn_reset_filters.click()
+            window.search_bar.clear()
             self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 1))
             self.assertTrue(window.image_list_widget.dragEnabled())
             window.close()
@@ -350,6 +409,12 @@ class GuiImagePipelineTests(unittest.TestCase):
                 image_loader=loader,
             )
             selector.show()
+            self.assertIsNotNone(selector.findChild(QFrame, 'faceSelectorHeader'))
+            self.assertIsNotNone(selector.findChild(QFrame, 'faceSelectorInstruction'))
+            buttons = selector.findChild(QDialogButtonBox)
+            self.assertEqual(buttons.button(QDialogButtonBox.Ok).text(), 'Назначить')
+            self.assertEqual(buttons.button(QDialogButtonBox.Cancel).text(), 'Отмена')
+            self.assertEqual(buttons.button(QDialogButtonBox.Ok).property('class'), 'primary')
             self.assertTrue(_wait_until(lambda: not selector._image_channels))
             pixmap = selector.list_widget.item(0).data(FACE_PIXMAP_ROLE)
             self.assertIsInstance(pixmap, QPixmap)

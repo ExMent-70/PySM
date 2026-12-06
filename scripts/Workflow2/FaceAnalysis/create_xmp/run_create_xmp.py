@@ -97,6 +97,7 @@ class PhotoType(str, Enum):
 
 class JsonKeys(str, Enum):
     FACES = "faces"
+    IMAGE_TYPE = "image_type"
     LOCATION_NAME = "location_name"
     ORIGINAL_BBOX = "original_bbox"
     ORIGINAL_SHAPE = "original_shape"
@@ -620,11 +621,26 @@ def _has_non_noise_identity_cluster(face: Dict[str, Any]) -> bool:
     return False
 
 
-def validate_xmp_tasks(tasks: List[Tuple[pathlib.Path, str, Dict[str, Any], str]],
-                       student_roster: Optional[StudentRoster]) -> None:
-    """Проверяет идентичность всех задач до создания первого XMP."""
+def _resolve_photo_type(file_data: Dict[str, Any], face_count: int, json_key: str) -> PhotoType:
+    """Преобразует сохранённый тип снимка в жанр XMP; для старых записей считает лица."""
+    image_type = file_data.get(JsonKeys.IMAGE_TYPE.value)
+    if image_type == "portrait":
+        return PhotoType.PORTRAIT
+    if image_type == "group":
+        return PhotoType.GROUP
+    if image_type is not None:
+        raise ValueError(f"{json_key}: некорректный image_type {image_type!r}.")
+    return PhotoType.PORTRAIT if face_count == 1 else PhotoType.GROUP
+
+
+def validate_xmp_tasks(
+    tasks: List[Tuple[pathlib.Path, str, Dict[str, Any], str]],
+    student_roster: Optional[StudentRoster],
+) -> List[PhotoType]:
+    """Проверяет задачи до записи и возвращает жанр XMP для каждой из них."""
 
     output_sources: Dict[str, str] = {}
+    photo_types: List[PhotoType] = []
     for xmp_path, json_key, file_data, _image_filename in tasks:
         output_key = os.path.normcase(os.path.abspath(xmp_path))
         previous_source = output_sources.get(output_key)
@@ -638,6 +654,8 @@ def validate_xmp_tasks(tasks: List[Tuple[pathlib.Path, str, Dict[str, Any], str]
         faces = file_data.get(JsonKeys.FACES.value, list())
         if not isinstance(faces, list):
             raise ValueError(f"{json_key}: поле faces должно быть массивом.")
+        face_count = file_data.get(JsonKeys.FACE_COUNT.value, len(faces))
+        photo_types.append(_resolve_photo_type(file_data, face_count, json_key))
         for face_index, face in enumerate(faces):
             if not isinstance(face, dict):
                 raise ValueError(
@@ -673,6 +691,7 @@ def validate_xmp_tasks(tasks: List[Tuple[pathlib.Path, str, Dict[str, Any], str]
                         "портретный/matched-кластер не содержит student_id. "
                         "Исправьте данные в cluster_editor."
                     )
+    return photo_types
 
 
 def run_xmp_creation(
@@ -758,7 +777,7 @@ def run_xmp_creation(
         logger.info("Нет файлов для обработки.")
         return
 
-    validate_xmp_tasks(tasks, student_roster)
+    photo_types = validate_xmp_tasks(tasks, student_roster)
     if minimal_mode:
         logger.info("ℹ️ Данные лиц и student_id недоступны.")
     elif student_roster is None:
@@ -777,8 +796,9 @@ def run_xmp_creation(
     errors = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = dict()
-        for xmp_path, orig_key, file_data, real_image_filename in tasks:
-            
+        for task, photo_type in zip(tasks, photo_types, strict=True):
+            xmp_path, orig_key, file_data, real_image_filename = task
+
             if minimal_mode:
                 future = executor.submit(
                     processor.process_minimal_file, xmp_path, real_image_filename,
@@ -787,8 +807,6 @@ def run_xmp_creation(
                 futures[future] = real_image_filename
                 continue
 
-            face_count = file_data.get(JsonKeys.FACE_COUNT.value, len(file_data.get("faces", list())))
-            photo_type = PhotoType.PORTRAIT if face_count == 1 else PhotoType.GROUP
             file_landmarks = landmarks_data_full.get(orig_key, dict())
             
             future = executor.submit(

@@ -16,7 +16,9 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SCRIPT_DIR.parent))
 
 from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QMainWindow, QMessageBox, QProgressBar
+from PySide6.QtCore import QRect, QSize, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QListWidget, QMainWindow, QMessageBox, QProgressBar
 
 from run_cluster_editor import MainWindow
 from _lib.data_manager import ClusterDataManager
@@ -24,6 +26,7 @@ from _lib.data_models import Face, ImageRecord
 from _lib.editor_dialogs import FaceSelectorDialog
 from _lib.similar_faces import FaceAddress, FaceEmbeddingIndex, SearchCancelled, SimilarFace, face_address
 from _lib.similar_faces_controller import SimilarFacesController
+from _lib.similar_faces_dialog import BatchFaceDelegate, SimilarFacesDialog
 from pysm_lib.pysm_image_cache import AsyncImageLoader, QtImageCache
 
 
@@ -137,6 +140,215 @@ class GuiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def setUp(self):
+        context = mock.Mock()
+        context.get_structured.return_value = None
+        patcher = mock.patch('run_cluster_editor.pysm_context', context)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_batch_checkbox_is_inside_thumbnail_for_different_sizes(self):
+        widget = QListWidget()
+        delegate = BatchFaceDelegate(widget)
+        for size in (100, 150, 220):
+            with self.subTest(size=size):
+                widget.setIconSize(QSize(size, size))
+                cell = QRect(10, 20, size + 20, size + 60)
+                image = QRect(cell.x() + (cell.width() - size) // 2, cell.y() + 6, size, size)
+                checkbox = delegate.checkbox_rect(cell)
+                self.assertTrue(image.contains(checkbox))
+                self.assertLess(checkbox.right(), image.right())
+        widget.close()
+
+    def test_batch_dialog_selects_best_per_photo_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = QtImageCache(root / 'cache', memory_limit_bytes=1_000_000)
+            loader = AsyncImageLoader(cache, max_threads=1)
+            first, second = root / 'a.jpg', root / 'b.jpg'
+            img = QImage(100, 100, QImage.Format.Format_RGB32)
+            img.fill(0)
+            img.save(str(first)); img.save(str(second))
+            faces = [Face([10, 10, 40, 40]), Face([40, 10, 70, 40]), Face([10, 10, 40, 40])]
+            hits = [SimilarFace(FaceAddress('a.jpg', 0, 0), 0.1),
+                    SimilarFace(FaceAddress('a.jpg', 1, 1), 0.2),
+                    SimilarFace(FaceAddress('b.jpg', 0, 0), 0.3)]
+            preview = mock.Mock()
+            w = WindowHarness(root)
+            dialog = SimilarFacesDialog([(hits[0], faces[0], first, (100, 100)),
+                                         (hits[1], faces[1], first, (100, 100)),
+                                         (hits[2], faces[2], second, (100, 100))],
+                                        'Иван', w, image_cache=cache, image_loader=loader,
+                                        preview_callback=preview)
+            dialog.setStyleSheet('QCheckBox::indicator:checked { background: #b5227a; width: 16px; height: 16px; }')
+            dialog.show()
+            deadline = time.monotonic() + 5
+            while dialog.channels and time.monotonic() < deadline:
+                self.app.processEvents(); time.sleep(0.005)
+            self.assertFalse(dialog.channels)
+            self.assertEqual(dialog.selected_hits(), [hits[0], hits[2]])
+            self.assertTrue(dialog.accept_button.isEnabled())
+            self.assertEqual(dialog.student_label.text(), 'Иван')
+            self.assertIn('3 лица', dialog.found_label.text())
+            self.assertEqual(dialog.status.text(), 'Выбрано фотографий: 2')
+            self.assertEqual(dialog.accept_button.property('class'), 'primary')
+            self.app.processEvents()
+            for label in (dialog.found_label, dialog.status_hint):
+                self.assertFalse(label.wordWrap())
+                self.assertGreaterEqual(label.width(), label.fontMetrics().horizontalAdvance(label.text()))
+            dialog.clear_selection()
+            self.assertFalse(dialog.accept_button.isEnabled())
+            item_rect = dialog.list_widget.visualItemRect(dialog.list_widget.item(0))
+            checkbox_rect = dialog.list_widget.itemDelegate().checkbox_rect(item_rect)
+            QTest.mouseClick(dialog.list_widget.viewport(), Qt.MouseButton.LeftButton,
+                             pos=checkbox_rect.center())
+            self.assertEqual(dialog.selected_hits(), [hits[0]])
+            self.app.processEvents()
+            rendered = dialog.list_widget.viewport().grab().toImage()
+            self.assertEqual(rendered.pixelColor(checkbox_rect.left() + 3, checkbox_rect.top() + 3).name(), '#b5227a')
+            dialog.setStyleSheet('QCheckBox::indicator:checked { background: #22aaee; width: 16px; height: 16px; }')
+            self.app.processEvents()
+            rendered = dialog.list_widget.viewport().grab().toImage()
+            self.assertEqual(rendered.pixelColor(checkbox_rect.left() + 3, checkbox_rect.top() + 3).name(), '#22aaee')
+            QTest.mouseClick(dialog.list_widget.viewport(), Qt.MouseButton.LeftButton,
+                             pos=checkbox_rect.center())
+            self.assertEqual(dialog.selected_hits(), [])
+            dialog.list_widget.setCurrentRow(0)
+            dialog.list_widget.setFocus()
+            QTest.keyClick(dialog.list_widget, Qt.Key.Key_Space)
+            self.assertEqual(dialog.selected_hits(), [hits[0]])
+            dialog.clear_selection()
+            dialog.select_all()
+            self.assertEqual(dialog.selected_hits(), [hits[0], hits[2]])
+            dialog.list_widget.item(1).setCheckState(Qt.CheckState.Checked)
+            self.assertEqual(dialog.selected_hits(), [hits[1], hits[2]])
+            dialog._preview(dialog.list_widget.item(1))
+            preview.assert_called_once_with(hits[1])
+            dialog.clear_selection()
+            self.assertEqual(dialog.selected_hits(), [])
+            dialog.reject(); loader.cancel_all(); loader.wait_for_done(5000); w.close()
+
+    def test_batch_review_applies_selected_once_per_photo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w = WindowHarness(root)
+            first, alternate, second, untouched = [Face([0, 0, 5, 5]) for _ in range(4)]
+            w.data_manager.records = {'a.jpg': record('a.jpg', [first, alternate]),
+                                      'b.jpg': record('b.jpg', [second]),
+                                      'c.jpg': record('c.jpg', [untouched])}
+            for name in w.data_manager.records:
+                (root / name).touch()
+            hits = [SimilarFace(FaceAddress('a.jpg', 0, 0), 0.1),
+                    SimilarFace(FaceAddress('a.jpg', 1, 1), 0.2),
+                    SimilarFace(FaceAddress('b.jpg', 0, 0), 0.3),
+                    SimilarFace(FaceAddress('c.jpg', 0, 0), 0.4)]
+            controller = SimilarFacesController(w)
+            controller.manager = w.data_manager
+            controller.identities = {(name, i): face for name, r in w.data_manager.records.items()
+                                     for i, face in enumerate(r.faces)}
+            controller.target_id, controller.student_id, controller.target_name = '0', 'A7K3-S001', 'Иван'
+            dialog = mock.Mock()
+            # Защита остаётся и при некорректном результате диалога с двумя лицами одного фото.
+            dialog.selected_hits.return_value = hits[:3]
+            with mock.patch.object(QMessageBox, 'information'), \
+                 mock.patch('_lib.similar_faces_controller.SimilarFacesDialog', return_value=dialog) as factory, \
+                 mock.patch('_lib.similar_faces_controller.ImageViewer') as viewer:
+                def accept_after_preview():
+                    factory.call_args.kwargs['preview_callback'](hits[0])
+                    return QDialog.DialogCode.Accepted
+
+                dialog.exec.side_effect = accept_after_preview
+                controller._review(hits, 0)
+            self.assertIs(viewer.call_args.kwargs['allow_face_assignment'], False)
+            self.assertEqual(first.student_id, 'A7K3-S001')
+            self.assertIsNone(alternate.student_id)
+            self.assertEqual(second.student_id, 'A7K3-S001')
+            self.assertIsNone(untouched.student_id)
+            w.close()
+
+    def test_batch_dialog_does_not_select_candidate_without_thumbnail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = QtImageCache(root / 'cache', memory_limit_bytes=1_000_000)
+            loader = AsyncImageLoader(cache, max_threads=1)
+            photo = root / 'a.jpg'
+            image = QImage(10, 10, QImage.Format.Format_RGB32)
+            image.fill(0); image.save(str(photo))
+            hit = SimilarFace(FaceAddress('a.jpg', 0, 0), 0.1)
+            w = WindowHarness(root)
+            dialog = SimilarFacesDialog([(hit, Face([0, 0, 0, 0]), photo, (10, 10))],
+                                        'Иван', w, image_cache=cache, image_loader=loader)
+            dialog.select_all()
+            self.assertEqual(dialog.selected_hits(), [])
+            self.assertFalse(dialog.accept_button.isEnabled())
+            self.assertIn('Нет миниатюры', dialog.list_widget.item(0).text())
+            dialog.reject(); loader.cancel_all(); loader.wait_for_done(5000); w.close()
+
+    def test_manual_batch_skips_already_assigned_and_keeps_other_photos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = WindowHarness(Path(tmp))
+            w.mode = 'matches'
+            w.similar_faces_controller = mock.Mock(busy=False)
+            assigned = Face([0, 0, 1, 1], student_id='A7K3-S001',
+                            extra_data={'matched_portrait_cluster_label': 0})
+            blocked = Face([0, 0, 1, 1])
+            allowed = Face([0, 0, 1, 1])
+            w.data_manager.records = {'same.jpg': record('same.jpg', [assigned, blocked]),
+                                      'other.jpg': record('other.jpg', [allowed])}
+            with mock.patch.object(QMessageBox, 'information') as message:
+                MainWindow._process_drop_logic(w, 'error_matches', '0', ['same.jpg', 'other.jpg'])
+            self.assertIsNone(blocked.student_id)
+            self.assertEqual(assigned.student_id, 'A7K3-S001')
+            self.assertEqual(allowed.student_id, 'A7K3-S001')
+            self.assertIn('same.jpg', message.call_args.args[2])
+            w.similar_faces_controller.start.assert_called_once_with('0', {'other.jpg': 0})
+            w.close()
+
+    def test_similar_review_skips_photo_with_existing_assignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = WindowHarness(Path(tmp))
+            unknown = Face([0, 0, 1, 1])
+            known = Face([0, 0, 1, 1], student_id='A7K3-S001',
+                         extra_data={'matched_portrait_cluster_label': 0})
+            w.data_manager.records = {'photo.jpg': record('photo.jpg', [unknown, known])}
+            (Path(tmp) / 'photo.jpg').touch()
+            controller = SimilarFacesController(w)
+            controller.manager = w.data_manager
+            controller.identities = {('photo.jpg', 0): unknown}
+            controller.target_id, controller.student_id, controller.target_name = '0', 'A7K3-S001', 'Иван'
+            with mock.patch.object(QMessageBox, 'information'), \
+                 mock.patch('_lib.similar_faces_controller.SimilarFacesDialog') as dialog:
+                controller._review([SimilarFace(FaceAddress('photo.jpg', 0, 0), 0.0)], 0)
+            dialog.assert_not_called()
+            self.assertIsNone(unknown.student_id)
+            self.assertEqual(known.student_id, 'A7K3-S001')
+            w.close()
+
+    def test_similar_review_rechecks_assignment_after_dialog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = WindowHarness(Path(tmp))
+            unknown, other = Face([0, 0, 1, 1]), Face([2, 0, 3, 1])
+            w.data_manager.records = {'photo.jpg': record('photo.jpg', [unknown, other])}
+            (Path(tmp) / 'photo.jpg').touch()
+            controller = SimilarFacesController(w)
+            controller.manager = w.data_manager
+            controller.identities = {('photo.jpg', 0): unknown}
+            controller.target_id, controller.student_id, controller.target_name = '0', 'A7K3-S001', 'Иван'
+            dialog = mock.Mock()
+            def assign_during_dialog():
+                other.student_id = 'A7K3-S001'
+                other.extra_data['matched_portrait_cluster_label'] = 0
+                return QDialog.DialogCode.Accepted
+            dialog.exec.side_effect = assign_during_dialog
+            hit = SimilarFace(FaceAddress('photo.jpg', 0, 0), 0.0)
+            dialog.selected_hits.return_value = [hit]
+            with mock.patch.object(QMessageBox, 'information'), \
+                 mock.patch('_lib.similar_faces_controller.SimilarFacesDialog', return_value=dialog):
+                controller._review([hit], 0)
+            self.assertIsNone(unknown.student_id)
+            self.assertEqual(other.student_id, 'A7K3-S001')
+            w.close()
+
     def test_matches_window_has_search_threshold(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -198,17 +410,18 @@ class GuiTests(unittest.TestCase):
             portrait = Face([0, 0, 1, 1], cluster_label=0, student_id="A7K3-S001")
             manager.records = {
                 "seed.jpg": record("seed.jpg", [seed]),
-                "photo.jpg": record("photo.jpg", [unknown, known, trash]),
+                "photo.jpg": record("photo.jpg", [unknown, trash]),
+                "already.jpg": record("already.jpg", [known]),
                 "ref.jpg": record("ref.jpg", [portrait], portrait=True),
             }
             (root / "photo.jpg").touch()
-            write_embeddings(manager.embeddings_dir, [[1, 0]] * 5, {"seed.jpg": [0], "photo.jpg": [1, 2, 3], "ref.jpg": [4]})
+            write_embeddings(manager.embeddings_dir, [[1, 0]] * 5, {"seed.jpg": [0], "photo.jpg": [1, 2], "already.jpg": [3], "ref.jpg": [4]})
             controller = SimilarFacesController(w)
             dialog = mock.Mock()
             dialog.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.get_selected_index.return_value = 0
-            with mock.patch("_lib.similar_faces_controller.FaceSelectorDialog", return_value=dialog) as selector:
-                with mock.patch("_lib.similar_faces_controller.russian_question", return_value=QMessageBox.StandardButton.Yes), mock.patch.object(QMessageBox, "information"):
+            dialog.selected_hits.return_value = [SimilarFace(FaceAddress('photo.jpg', 0, 0), 0.0)]
+            with mock.patch("_lib.similar_faces_controller.SimilarFacesDialog", return_value=dialog) as selector:
+                with mock.patch.object(QMessageBox, "information"):
                     controller.start("0", {"seed.jpg": 0})
                     deadline = time.monotonic() + 5
                     while controller.busy and time.monotonic() < deadline:
@@ -216,7 +429,7 @@ class GuiTests(unittest.TestCase):
                         time.sleep(0.005)
                     self.assertFalse(controller.busy)
                 self.assertEqual(selector.call_count, 1)
-                self.assertEqual(selector.call_args.args[1], [unknown])
+                self.assertEqual(selector.call_args.args[0][0][1], unknown)
             self.assertEqual(unknown.student_id, "A7K3-S001")
             self.assertEqual(unknown.extra_data["matched_portrait_cluster_label"], 0)
             self.assertIsNone(trash.student_id)
@@ -242,11 +455,11 @@ class GuiTests(unittest.TestCase):
             controller.target_name = "Иван"
             address = FaceAddress("photo.jpg", 0, 0)
             hits = [SimilarFace(address, 0.0)]
-            for outcome in (QDialog.DialogCode.Rejected, FaceSelectorDialog.FINISH_REVIEW):
-                with mock.patch("_lib.similar_faces_controller.russian_question", return_value=QMessageBox.StandardButton.Yes), mock.patch.object(QMessageBox, "information"):
-                    with mock.patch("_lib.similar_faces_controller.FaceSelectorDialog") as factory:
-                        factory.FINISH_REVIEW = FaceSelectorDialog.FINISH_REVIEW
+            for outcome in (QDialog.DialogCode.Rejected, QDialog.DialogCode.Accepted):
+                with mock.patch.object(QMessageBox, "information"):
+                    with mock.patch("_lib.similar_faces_controller.SimilarFacesDialog") as factory:
                         factory.return_value.exec.return_value = outcome
+                        factory.return_value.selected_hits.return_value = []
                         controller._review(hits, 0)
                 self.assertIsNone(face.student_id)
             w.data_manager.records["photo.jpg"].faces[0] = Face([0, 0, 1, 1])
@@ -290,7 +503,7 @@ class GuiTests(unittest.TestCase):
                 unknown = Face([0, 0, 1, 1])
                 w.data_manager.records = {"seed.jpg": record("seed.jpg", [source]), "other.jpg": record("other.jpg", [unknown])}
                 controller = SimilarFacesController(w)
-                with mock.patch.object(QMessageBox, "warning") as warning, mock.patch("_lib.similar_faces_controller.russian_question") as question:
+                with mock.patch.object(QMessageBox, "warning") as warning, mock.patch("_lib.similar_faces_controller.SimilarFacesDialog") as question:
                     controller.start("0", {"seed.jpg": 0})
                     if cancel_search:
                         controller.cancel_search()

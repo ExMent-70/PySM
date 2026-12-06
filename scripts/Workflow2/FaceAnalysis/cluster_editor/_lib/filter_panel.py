@@ -105,6 +105,7 @@ def build_filter_panel(window):
     scopes = [("Любое лицо", "any"), ("Все лица", "all")]
     if window.mode in {"face", "matches"}:
         scopes.append(("Лицо текущего кластера", "cluster"))
+    scopes.append(("Неопознанные лица", "unrecognized"))
     window.filter_face_scope = _combo(scopes)
     window.filter_gender = _combo([("Любой", "any"), ("Мужской", "male"), ("Женский", "female"), ("Нет данных", "unknown")])
     window.filter_eyes = _combo([("Любое", "any"), ("Оба открыты", "open"), ("Есть закрытый", "closed"), ("Нет данных", "unknown")])

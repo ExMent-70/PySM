@@ -8,6 +8,16 @@ from .base import EditorStrategy, natural_sort_key
 
 logger = logging.getLogger(__name__)
 
+
+def _clear_face_assignment(face: Face) -> None:
+    """Удаляет назначения, устаревшие при изменении портретной классификации."""
+    face.cluster_label = None
+    face.student_id = None
+    face.extra_data.pop('matched_portrait_cluster_label', None)
+    face.extra_data.pop('match_distance', None)
+    face.extra_data.pop('manual_person_cluster', None)
+
+
 class FaceModeStrategy(EditorStrategy):
     @property
     def mode_name(self) -> str:
@@ -89,24 +99,27 @@ class FaceModeStrategy(EditorStrategy):
             if target_id == "group":
                 if record.image_type == 'portrait' or record.face_count == 1:
                     record.image_type = 'group'
+                    record.image_type_override = 'group'
                     if record.removed_faces:
                         record.faces.extend(record.removed_faces)
                         record.removed_faces = list()
                         record.faces.sort(key=lambda f: f.face_index if f.face_index is not None else float('inf'))
 
                     record.face_count = len(record.faces)
-                    for f in record.faces: 
-                        f.cluster_label = None
-                        f.student_id = None
+                    for f in record.faces:
+                        _clear_face_assignment(f)
             else:
                 if record.image_type == 'group' or record.face_count > 1:
                     record.image_type = 'portrait'
+                    record.image_type_override = 'portrait'
                 
                 target_idx = 0
                 if face_selection_map and filename in face_selection_map:
                     target_idx = face_selection_map[filename]
                 
                 if record.faces and 0 <= target_idx < len(record.faces):
+                    for face in record.faces + record.removed_faces:
+                        _clear_face_assignment(face)
                     selected_face = record.faces[target_idx]
                     faces_to_remove =[f for i, f in enumerate(record.faces) if i != target_idx]
                     record.removed_faces.extend(faces_to_remove)
