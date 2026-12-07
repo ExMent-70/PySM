@@ -125,13 +125,16 @@ class EmbeddingLoader:
              pass 
         self.embeddings_dir = embeddings_dir
 
-    def load(self, data_type: str) -> Tuple[Optional[np.ndarray], Optional[Dict[str, Any]]]:
+    def load(
+        self, data_type: str, *, log_count: bool = True,
+    ) -> Tuple[Optional[np.ndarray], Optional[Dict[str, Any]]]:
         """
         Загружает пару файлов: эмбеддинги и их индекс.
         
         Args:
             data_type: Тип данных. В новой архитектуре используйте 'faces'.
                        (Ищет файлы {data_type}_embeddings.npy и {data_type}_index.json)
+            log_count: Выводить стандартное сообщение о количестве загруженных векторов.
         
         Returns:
             Tuple[embeddings, index_data]:
@@ -169,7 +172,8 @@ class EmbeddingLoader:
             # Для нового типа 'faces' (Unified Storage) индекс загружается "как есть":
             # { "img1.jpg": [0], "img2.jpg": [1, 2] }
             
-            logger.info(f"️{icon_info} Загружено <b>{embeddings.shape[0]}</b> векторов для <i>{data_type}</i>")
+            if log_count:
+                logger.info(f"️{icon_info} Загружено <b>{embeddings.shape[0]}</b> векторов для <i>{data_type}</i>")
             return embeddings, index_data
         except Exception as e:
             logger.error(f"{icon_error} Ошибка загрузки эмбеддингов для '{data_type}': {e}", exc_info=True)
