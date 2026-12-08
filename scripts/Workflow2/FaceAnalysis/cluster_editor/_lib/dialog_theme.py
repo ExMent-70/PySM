@@ -42,3 +42,18 @@ def style_primary_button(button):
             style += (f" QPushButton:disabled {{ background-color: {disabled['background-color']}; "
                       f"color: {disabled['color']}; }}")
         button.setStyleSheet(style)
+
+
+def style_danger_button(button):
+    """Применяет danger или цвета ошибки, если тема не задаёт этот класс."""
+    set_widget_class(button, 'danger')
+    app = QApplication.instance()
+    qss = app.styleSheet() if app else ''
+    if 'class~="danger"' in qss or "class~='danger'" in qss:
+        return
+    colors = theme_api.get_parsed_style('status_error')
+    if colors.get('background-color') and colors.get('color'):
+        button.setStyleSheet(
+            f"QPushButton {{ background-color: {colors['background-color']}; "
+            f"color: {colors['color']}; border-color: {colors['background-color']}; }}"
+        )

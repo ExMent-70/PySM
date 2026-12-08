@@ -7,6 +7,8 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 
+from .dialog_theme import style_primary_button
+
 
 def _combo(options):
     widget = QComboBox()
@@ -49,11 +51,12 @@ def build_filter_panel(window):
     """Создать компактные группы условий и настройки поиска похожих лиц."""
     panel = QWidget()
     outer = QVBoxLayout(panel)
-    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setContentsMargins(6, 6, 6, 6)
     window.filter_result_label = QLabel("Результат: —")
     outer.addWidget(window.filter_result_label)
     window.btn_reset_filters = QPushButton("Сбросить все фильтры")
-    outer.addWidget(window.btn_reset_filters)
+    style_primary_button(window.btn_reset_filters)
+    outer.addWidget(window.btn_reset_filters, alignment=Qt.AlignmentFlag.AlignLeft)
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     content = QWidget()

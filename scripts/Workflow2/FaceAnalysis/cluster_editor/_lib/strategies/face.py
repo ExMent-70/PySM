@@ -3,6 +3,7 @@ import logging
 from typing import Dict, List, Optional
 from collections import defaultdict
 
+from _common.match_candidate import CANDIDATE_KEY
 from ..data_models import ImageRecord, Face
 from .base import EditorStrategy, natural_sort_key
 
@@ -16,6 +17,7 @@ def _clear_face_assignment(face: Face) -> None:
     face.extra_data.pop('matched_portrait_cluster_label', None)
     face.extra_data.pop('match_distance', None)
     face.extra_data.pop('manual_person_cluster', None)
+    face.extra_data.pop(CANDIDATE_KEY, None)
 
 
 class FaceModeStrategy(EditorStrategy):

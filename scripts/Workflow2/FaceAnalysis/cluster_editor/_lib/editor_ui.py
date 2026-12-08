@@ -7,12 +7,13 @@
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QSplitter,
-    QLineEdit, QMenu, QListWidget, QSlider, QTextEdit, QProgressBar, QTabWidget,
+    QLineEdit, QMenu, QListWidget, QSlider, QTextEdit, QProgressBar, QTabWidget, QSizePolicy,
 )
 from PySide6.QtCore import Qt
 
 from .editor_widgets import ImageDragListWidget, ClusterDropListWidget, FaceDetailsWidget
 from .editor_delegates import FACE_MIN, FACE_MAX, FACE_SIZE, FACE_SIZE_PORTRAIT
+from .dialog_theme import emphasize, information_block, style_primary_button
 from .filter_panel import build_filter_panel
 
 # --- Интеграция с контекстом системы ---
@@ -35,6 +36,21 @@ except ImportError:
     WindowStateManager = None
     def set_widget_class(widget, css_class):
         pass
+
+
+def _add_section_header(layout: QVBoxLayout, name: str, text: str) -> QLabel:
+    """Добавляет однострочный заголовок в стиле окна выбора кластера."""
+    header = information_block(layout.parentWidget(), name, "collection_info")
+    header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+    row = QHBoxLayout(header)
+    row.setContentsMargins(12, 8, 12, 8)
+    label = QLabel(text, header)
+    # Длинное название кластера не должно фиксировать минимальную ширину панели.
+    label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    emphasize(label, 2)
+    row.addWidget(label)
+    layout.addWidget(header)
+    return label
 
 
 class EditorUIBuilder:
@@ -63,10 +79,9 @@ class EditorUIBuilder:
         if window.mode == 'matches': left_label_text = "Эталоны (Портреты)"
         elif window.mode == 'cleaning': left_label_text = "Технические группы"
         
-        window.cluster_list_title = QLabel(
-            f"{window.photo_session}: {left_label_text}"
+        window.cluster_list_title = _add_section_header(
+            left_layout, "clusterListHeader", f"{window.photo_session}: {left_label_text}"
         )
-        left_layout.addWidget(window.cluster_list_title)
         
         window.search_bar = QLineEdit()
         window.search_bar.setPlaceholderText("Поиск...")
@@ -105,6 +120,8 @@ class EditorUIBuilder:
         if window.mode == 'cleaning':
             window.save_button.setText("Удалить мусор и Сохранить")
             window.save_button.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold;")
+        else:
+            style_primary_button(window.save_button)
         window.save_button.clicked.connect(lambda: window._save_changes(silent=False))
         btn_layout.addWidget(window.save_button)
         
@@ -117,8 +134,7 @@ class EditorUIBuilder:
         center_layout = QVBoxLayout(center_widget)
         center_layout.setContentsMargins(0, 0, 0, 0)
         
-        window.gallery_label = QLabel("Галерея")
-        center_layout.addWidget(window.gallery_label)
+        window.gallery_label = _add_section_header(center_layout, "galleryHeader", "Галерея")
         
         window.image_list_widget = ImageDragListWidget(window)
         window.image_list_widget.setViewMode(QListWidget.ViewMode.IconMode)
@@ -147,18 +163,17 @@ class EditorUIBuilder:
         window.filter_tabs = QTabWidget()
         right_widget = QWidget()
         right_layout = QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setContentsMargins(6, 6, 6, 6)
         
         if window.data_manager.strategy.show_face_details_panel():
             
-            window.photo_info_label = QLabel("Информация о фото")
-            right_layout.addWidget(window.photo_info_label)
+            window.photo_info_label = _add_section_header(right_layout, "photoInfoHeader", "Информация о фото")
             
             window.photo_info_viewer = QTextEdit()
             window.photo_info_viewer.setReadOnly(True)
             right_layout.addWidget(window.photo_info_viewer, 15) 
             
-            right_layout.addWidget(QLabel("Лица на фото"))
+            _add_section_header(right_layout, "photoFacesHeader", "Лица на фото")
             window.face_details_widget = FaceDetailsWidget(window, mode=window.mode)
             if IS_MANAGED_RUN: set_widget_class(window.face_details_widget, "face-panel")
             
@@ -180,7 +195,7 @@ class EditorUIBuilder:
             window.face_size_slider.valueChanged.connect(window._on_face_size_changed)
             right_layout.addWidget(window.face_size_slider)
             
-            right_layout.addWidget(QLabel("Информация о выбранном лице"))
+            _add_section_header(right_layout, "selectedFaceHeader", "Информация о выбранном лице")
             window.face_info_viewer = QTextEdit()
             window.face_info_viewer.setReadOnly(True)
             right_layout.addWidget(window.face_info_viewer, 24)

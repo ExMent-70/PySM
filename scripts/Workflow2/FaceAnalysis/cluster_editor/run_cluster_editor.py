@@ -214,6 +214,8 @@ class MainWindow(QMainWindow):
         self.filter_manager = GalleryFilterManager(self)
         
         EditorUIBuilder.build_ui(self)
+        if self.mode == "matches":
+            self.menu_manager.bind_face_shortcuts()
         self.filter_manager.bind_ui()
         if IS_MANAGED_RUN and pysm_context:
             try:
@@ -346,6 +348,9 @@ class MainWindow(QMainWindow):
         return None
 
     def _start_initial_data_load(self) -> None:
+        # Таймер запускается после показа окна, когда Qt уже выбрал начальный фокус.
+        if self.mode == "matches":
+            self.image_list_widget.setFocus(Qt.FocusReason.OtherFocusReason)
         self.gallery_label.setText("Загрузка данных...")
         self._start_data_load(self.data_manager, self._on_initial_data_loaded)
 

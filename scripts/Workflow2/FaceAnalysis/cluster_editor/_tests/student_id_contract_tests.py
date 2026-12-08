@@ -14,6 +14,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from _lib.data_manager import ClusterDataManager
+from _common.match_candidate import CANDIDATE_KEY, candidate_input_revision
 from _lib.data_models import Face, ImageRecord
 from _lib.strategies.matches import MatchesModeStrategy
 from _lib.student_roster import load_student_roster
@@ -135,6 +136,67 @@ class FaceModelTests(unittest.TestCase):
 
 
 class DataManagerTests(unittest.TestCase):
+    def test_manual_assignment_preserves_candidate_and_its_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster = write_roster(root)
+            reference, working = root / 'SCHOOL', root / 'STREET'
+            for session in (reference, working):
+                embeddings = session / '_Embeddings'
+                embeddings.mkdir(parents=True)
+                (embeddings / 'faces_embeddings.npy').write_bytes(b'unchanged')
+                (embeddings / 'faces_index.json').write_text('{}', encoding='utf-8')
+            ref_data = {
+                'p.jpg': {'face_count': 1, 'original_shape': [100, 100], 'faces': [
+                    {'bbox': [1, 2, 3, 4], 'cluster_label': 0, 'student_id': 'A7K3-S001'}]},
+                'q.jpg': {'face_count': 1, 'original_shape': [100, 100], 'faces': [
+                    {'bbox': [1, 2, 3, 4], 'cluster_label': 1, 'student_id': 'A7K3-S002'}]},
+            }
+            ref_path = reference / 'info_faces.json'
+            ref_path.write_text(json.dumps(ref_data), encoding='utf-8')
+            revision = candidate_input_revision(working, reference, ref_data)
+            candidate = {'cluster_label': 0, 'student_id': 'A7K3-S001',
+                         'distance': 0.4832, 'input_revision': revision}
+            path = working / 'info_faces.json'
+            path.write_text(json.dumps({
+                'g.jpg': {'face_count': 1, 'image_type': 'group', 'original_shape': [100, 100],
+                          'faces': [{'bbox': [1, 2, 3, 4], CANDIDATE_KEY: candidate}]}
+            }), encoding='utf-8')
+            manager = ClusterDataManager(working, reference, mode='matches', student_list_file=roster)
+            self.assertEqual(manager.load_data(), (True, ''))
+            self.assertEqual(manager.candidate_input_revision, revision)
+            manager.assign_manual_match('g.jpg', '1', 'A7K3-S002', 0)
+            self.assertTrue(manager.save_data(), manager.last_error)
+            saved = json.loads(path.read_text(encoding='utf-8'))['g.jpg']['faces'][0]
+            self.assertEqual(saved['matched_portrait_cluster_label'], 1)
+            self.assertEqual(saved['match_distance'], 0.0)
+            self.assertEqual(saved[CANDIDATE_KEY], candidate)
+            self.assertEqual(manager.load_data(), (True, ''))
+            manager.unassign_manual_match('g.jpg', '1')
+            self.assertTrue(manager.save_data(), manager.last_error)
+            self.assertEqual(manager.load_data(), (True, ''))
+            face = manager.records['g.jpg'].faces[0]
+            self.assertIsNone(face.extra_data['matched_portrait_cluster_label'])
+            self.assertEqual(face.extra_data[CANDIDATE_KEY], candidate)
+            self.assertEqual(manager.candidate_input_revision, revision)
+
+            # Смена обложки/геометрии не меняет векторы эталона.
+            ref_data['p.jpg']['faces'][0]['bbox'] = [5, 6, 7, 8]
+            ref_path.write_text(json.dumps(ref_data), encoding='utf-8')
+            self.assertEqual(manager.load_data(), (True, ''))
+            self.assertEqual(manager.candidate_input_revision, revision)
+
+            # Изменение другого эталона тоже может повлиять на ближайшего кандидата.
+            ref_data['q.jpg']['faces'][0]['cluster_label'] = 2
+            ref_path.write_text(json.dumps(ref_data), encoding='utf-8')
+            self.assertEqual(manager.load_data(), (True, ''))
+            self.assertNotEqual(manager.candidate_input_revision, revision)
+            ref_data['q.jpg']['faces'][0]['cluster_label'] = 1
+            ref_path.write_text(json.dumps(ref_data), encoding='utf-8')
+            (working / '_Embeddings' / 'faces_embeddings.npy').write_bytes(b'replaced vectors')
+            self.assertEqual(manager.load_data(), (True, ''))
+            self.assertNotEqual(manager.candidate_input_revision, revision)
+
     def test_face_reclassification_clears_only_affected_face_assignments(self):
         from _lib.strategies.face import FaceModeStrategy
         with tempfile.TemporaryDirectory() as tmp:

@@ -67,7 +67,7 @@ class FaceEmbeddingIndex:
         self._vectors = None
         self._index = None
 
-    def load(self, directory: Path, cancel: Event) -> None:
+    def load(self, directory: Path, cancel: Event, *, log_count: bool = True) -> None:
         check_cancelled(cancel)
         paths = [directory / "faces_embeddings.npy", directory / "faces_index.json"]
         try:
@@ -80,7 +80,7 @@ class FaceEmbeddingIndex:
             raise ValueError("Не найдены файлы эмбеддингов рабочей фотосессии.") from exc
         if signature == self._signature:
             return
-        vectors, index = EmbeddingLoader(directory).load("faces")
+        vectors, index = EmbeddingLoader(directory).load("faces", log_count=log_count)
         check_cancelled(cancel)
         if (
             not isinstance(vectors, np.ndarray)
@@ -94,9 +94,13 @@ class FaceEmbeddingIndex:
         self._vectors, self._index = vectors, index
         self._signature = signature
 
-    def vector(self, address: FaceAddress) -> np.ndarray | None:
-        """Skip missing, nonfinite and zero vectors instead of guessing indices."""
+    @property
+    def revision(self):
+        """Идентификатор загруженных файлов векторов и индекса."""
+        return self._signature
 
+    def raw_vector(self, address: FaceAddress) -> np.ndarray | None:
+        """Возвращает исходный вектор по сохранённому индексу лица."""
         indices = self._index.get(address.filename)
         if not isinstance(indices, list) or not 0 <= address.slot < len(indices):
             return None
@@ -105,6 +109,13 @@ class FaceEmbeddingIndex:
             return None
         vector = np.asarray(self._vectors[row], dtype=np.float64)
         if not np.isfinite(vector).all():
+            return None
+        return vector
+
+    def vector(self, address: FaceAddress) -> np.ndarray | None:
+        """Skip missing, nonfinite and zero vectors instead of guessing indices."""
+        vector = self.raw_vector(address)
+        if vector is None:
             return None
         norm = np.linalg.norm(vector)
         if not np.isfinite(norm) or norm == 0:

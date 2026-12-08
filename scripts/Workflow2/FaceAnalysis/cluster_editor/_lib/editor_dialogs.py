@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox, QFormLayout,
     QToolBox, QLineEdit, QWidget, QScrollArea, QMessageBox
 )
-from PySide6.QtGui import QFontMetrics, QImage, QPixmap, QPainter, QTransform, QWheelEvent, QMouseEvent
+from PySide6.QtGui import QFontMetrics, QIcon, QImage, QPixmap, QPainter, QTransform, QWheelEvent, QMouseEvent
 from PySide6.QtCore import (
     QObject,
     QRunnable,
@@ -32,7 +32,7 @@ from pysm_lib.pysm_image_cache import (
 
 from .image_requests import face_thumbnail_request
 from .dialog_window_state import bind_dialog_state
-from .dialog_theme import information_block, emphasize, style_primary_button
+from .dialog_theme import information_block, emphasize, style_danger_button, style_primary_button
 from pysm_lib.pysm_theme_api import set_widget_class
 from .editor_delegates import FACE_PIXMAP_ROLE, FaceItemDelegate, ClusterItemDelegate
 
@@ -646,6 +646,9 @@ class EnhanceSettingsDialog(QDialog):
         }
 
 # Остальные классы без изменений
+CREATE_CLUSTER_RESULT = 2  # Отдельно от QDialog.DialogCode.Accepted и Rejected.
+
+
 class ClusterSelectionDialog(QDialog):
     """Выбор существующего кластера с теми же карточками, что в редакторе."""
 
@@ -654,13 +657,15 @@ class ClusterSelectionDialog(QDialog):
     ICON_SIZE_MAX = 280
     ICON_SIZE_DEFAULT = 180
 
-    def __init__(self, window, parent=None):
+    def __init__(self, window, parent=None, *, candidate=None, candidate_occupied=False):
         super().__init__(parent or window)
         self.setWindowTitle("Выбор кластера")
         self.resize(720, 600)
         bind_dialog_state(self, 'cluster_selection')
         self.window = window
         self._channels = set()
+        self.candidate_button = None
+        self._candidate_item = None
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
         header = information_block(self, 'clusterSelectionHeader', 'collection_info')
@@ -696,9 +701,9 @@ class ClusterSelectionDialog(QDialog):
         self.size_label = QLabel(str(size), header)
         header_layout.addWidget(self.size_label)
         layout.addWidget(header)
-        search = QLineEdit(self)
-        search.setPlaceholderText("Поиск по имени или ID ученика…")
-        layout.addWidget(search)
+        self.search = QLineEdit(self)
+        self.search.setPlaceholderText("Поиск по имени или ID ученика…")
+        layout.addWidget(self.search)
         self.list_widget = QListWidget(self)
         self.list_widget.setViewMode(QListWidget.ViewMode.IconMode)
         self.list_widget.setResizeMode(QListWidget.ResizeMode.Adjust)
@@ -742,6 +747,13 @@ class ClusterSelectionDialog(QDialog):
             item.setToolTip(f'{surname} {first_name}'.strip())
             self.list_widget.addItem(item)
             faces = clusters.get(cid, [])
+            if (candidate and cid == str(candidate['cluster_label'])
+                    and data['student_id'] == candidate['student_id'] and faces
+                    and bool(faces[0].extra_data.get('manual_person_cluster')) == candidate.get('manual', False)):
+                self._add_candidate_button(
+                    header, header_layout, item, candidate['distance'], candidate_occupied,
+                    manual=candidate.get('manual', False),
+                )
             if faces and faces[0].filename and len(faces[0].bbox) == 4:
                 task = {"full_path": window._get_image_path(faces[0].filename),
                         "target_size": (self.ICON_SIZE_MAX, self.ICON_SIZE_MAX), "variant": "cluster_editor.cluster_selection_face.v1",
@@ -752,7 +764,7 @@ class ClusterSelectionDialog(QDialog):
                     self._channels.add(channel)
                     window.image_loader.request(request_data[0], channel=channel, persist=True, disk_format="PNG")
         self._set_icon_size(size)
-        search.textChanged.connect(self._filter)
+        self.search.textChanged.connect(self._filter)
         self.list_widget.itemDoubleClicked.connect(lambda _item: self.accept())
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Назначить")
@@ -764,7 +776,55 @@ class ClusterSelectionDialog(QDialog):
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer = QHBoxLayout()
+        self.create_cluster_button = QPushButton("Создать кластер", self)
+        self.create_cluster_button.setAutoDefault(False)
+        self.create_cluster_button.setToolTip("Создать новый кластер для этого лица")
+        style_danger_button(self.create_cluster_button)
+        self.create_cluster_button.clicked.connect(lambda: self.done(CREATE_CLUSTER_RESULT))
+        footer.addWidget(self.create_cluster_button)
+        footer.addStretch()
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
+
+    def _add_candidate_button(self, header, layout, item, distance, occupied, *, manual):
+        """Показывает подсказку отдельно от текущего выбора в списке."""
+        self._candidate_item = item
+        name = item.toolTip()
+        label = "Ручной кластер" if manual else "Ближайший эталон"
+        heading = f"{label} · {distance:.4f}"
+        button = QPushButton(header)
+        button.setAutoDefault(False)
+        button.setIconSize(QSize(44, 44))
+        short_name = button.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 200)
+        tooltip = f"{name}\nРасстояние: {distance:.4f}"
+        if occupied:
+            button.setText(f"{heading}\n{short_name}\nУже назначен на этом фото")
+            button.setEnabled(False)
+        else:
+            button.setText(f"{heading}\n{short_name}")
+            tooltip += "\nДвойной щелчок — назначить"
+        button.setToolTip(tooltip)
+        self.candidate_button = button
+        button.clicked.connect(self._select_candidate)
+        button.installEventFilter(self)
+        layout.insertWidget(1, button)  # Между заголовком и управлением размером.
+
+    def eventFilter(self, source, event: QEvent) -> bool:
+        if (source is self.candidate_button and source.isEnabled()
+                and event.type() == QEvent.Type.MouseButtonDblClick
+                and event.button() == Qt.MouseButton.LeftButton):
+            self._select_candidate()
+            self.accept()
+            return True
+        return super().eventFilter(source, event)
+
+    def _select_candidate(self):
+        """Переходит к карточке, не подтверждая назначение."""
+        if self._candidate_item.isHidden():
+            self.search.clear()
+        self.list_widget.setCurrentItem(self._candidate_item)
+        self.list_widget.scrollToItem(self._candidate_item)
 
     def _set_icon_size(self, size):
         """Обновляет сетку карточек без повторной загрузки миниатюр."""
@@ -797,6 +857,8 @@ class ClusterSelectionDialog(QDialog):
             if str(data['id']) == result.channel[2]:
                 data['pixmap'] = QPixmap.fromImage(result.image)
                 item.setData(Qt.ItemDataRole.UserRole, data)
+                if item is self._candidate_item:
+                    self.candidate_button.setIcon(QIcon(data['pixmap']))
                 break
 
     def selected_cluster(self):
@@ -822,12 +884,15 @@ class ClusterSelectionDialog(QDialog):
 class StudentSelectionDialog(QDialog):
     """Поиск и выбор записи ученика без свободного ввода личности."""
 
-    def __init__(self, students, current_student_id: str = "", parent=None):
+    def __init__(self, students, current_student_id: str = "", parent=None, *, photo_session=None):
         super().__init__(parent)
         self.setWindowTitle("Выбор ученика")
         self.resize(520, 480)
         bind_dialog_state(self, 'student_selection')
         self._students = list(students)
+        if photo_session is None:
+            photo_session = getattr(parent, "photo_session", None)
+        self._shoot_positions = self._read_shoot_positions(photo_session)
         self._selected_student_id: Optional[str] = None
 
         layout = QVBoxLayout(self)
@@ -858,6 +923,32 @@ class StudentSelectionDialog(QDialog):
                     self.student_list.setCurrentItem(item)
                     break
 
+    @staticmethod
+    def _read_shoot_positions(photo_session: Optional[str]) -> dict[str, int]:
+        """Берёт позиции в полном списке текущей съёмки, до фильтрации учеников."""
+        session = (photo_session or "").strip()
+        if not session or "." in session or not (IS_MANAGED_RUN and pysm_context):
+            return {}
+        key = f"wf_student_ids_order.{session}_ids_order"
+        try:
+            student_ids = pysm_context.get_structured(key)
+            if student_ids is None:
+                return {}
+            if not isinstance(student_ids, list):
+                raise ValueError("ожидается массив student_id")
+            positions = {}
+            for position, raw_id in enumerate(student_ids, 1):
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    raise ValueError(f"некорректный student_id на позиции {position}")
+                student_id = raw_id.strip().upper()
+                if student_id in positions:
+                    raise ValueError(f"student_id повторяется на позиции {position}")
+                positions[student_id] = position
+            return positions
+        except Exception as exc:
+            logger.warning("Не удалось прочитать порядок съёмки из %s: %s", key, exc)
+            return {}
+
     def _populate(self, query: str) -> None:
         query = query.strip().casefold()
         self.student_list.clear()
@@ -865,7 +956,11 @@ class StudentSelectionDialog(QDialog):
             searchable = f"{student.display_name} {student.student_id}".casefold()
             if query and query not in searchable:
                 continue
-            item = QListWidgetItem(student.display_label)
+            position = self._shoot_positions.get(student.student_id)
+            label = student.display_label
+            if position is not None:
+                label = f"№ {position:02d} — {label}"
+            item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, student.student_id)
             self.student_list.addItem(item)
         if self.student_list.count():

@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QFrame, QMessageBox, QSplitter, QWidget
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QFrame, QLabel, QMessageBox, QSplitter, QWidget
 
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
@@ -29,6 +29,7 @@ from run_cluster_editor import MainWindow
 from _lib.data_models import Face, ImageRecord
 from _lib.editor_delegates import FACE_PIXMAP_ROLE
 from _lib.editor_dialogs import EnhanceSettingsDialog, FaceSelectorDialog
+from _lib.dialog_theme import emphasize, information_block
 from _lib.editor_viewer import ImageViewer
 from pysm_lib.pysm_image_cache import AsyncImageLoader, QtImageCache
 
@@ -55,6 +56,52 @@ class GuiImagePipelineTests(unittest.TestCase):
         patcher = mock.patch('run_cluster_editor.pysm_context', self.context)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_main_panel_headers_and_tab_layout(self):
+        class WindowWithoutLoader(MainWindow):
+            def _start_initial_data_load(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            working = Path(tmp) / "Session" / "Output" / "Analysis_Test"
+            working.mkdir(parents=True)
+            roster = Path(tmp) / "class.list"
+            roster.write_text(json.dumps({"list_id": "A7K3", "students": [
+                {"student_id": "A7K3-S001", "surname": "Иванов", "name": "Иван"},
+            ]}), encoding="utf-8")
+            window = WindowWithoutLoader(working, None, "matches", 1, "", "", roster)
+            try:
+                dialog_header = information_block(window, "clusterSelectionHeader", "collection_info")
+                dialog_title = QLabel("Выберите ученика", dialog_header)
+                emphasize(dialog_title, 2)
+                for name, text in (
+                    ("clusterListHeader", "Test: Эталоны (Портреты)"),
+                    ("galleryHeader", "Галерея"),
+                    ("photoInfoHeader", "Информация о фото"),
+                    ("photoFacesHeader", "Лица на фото"),
+                    ("selectedFaceHeader", "Информация о выбранном лице"),
+                ):
+                    with self.subTest(header=name):
+                        header = window.findChild(QFrame, name)
+                        self.assertIsNotNone(header)
+                        self.assertEqual(
+                            header.styleSheet().replace(name, "clusterSelectionHeader"),
+                            dialog_header.styleSheet(),
+                        )
+                        title = header.findChild(QLabel)
+                        self.assertEqual(title.text(), text)
+                        self.assertTrue(title.font().bold())
+                        self.assertEqual(title.font().pointSize(), dialog_title.font().pointSize())
+                self.assertIs(window.gallery_label.parentWidget(), window.findChild(QFrame, "galleryHeader"))
+                info_margins = window.filter_tabs.widget(0).layout().getContentsMargins()
+                self.assertEqual(info_margins, (6, 6, 6, 6))
+                filter_layout = window.filter_tabs.widget(1).layout()
+                self.assertEqual(filter_layout.getContentsMargins(), info_margins)
+                button_item = filter_layout.itemAt(filter_layout.indexOf(window.btn_reset_filters))
+                self.assertEqual(button_item.alignment(), Qt.AlignmentFlag.AlignLeft)
+            finally:
+                window.close()
+                self.app.processEvents()
 
     def test_restored_search_selects_visible_cluster_and_handles_no_results(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,6 +143,58 @@ class GuiImagePipelineTests(unittest.TestCase):
             window.close()
             self.assertTrue(window.image_loader.wait_for_done(2000))
             self.app.processEvents()
+
+    def test_matches_startup_moves_initial_focus_from_search_to_gallery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            working = root / "Session" / "Output" / "Analysis_Test"
+            images = working / "JPG"
+            images.mkdir(parents=True)
+            filename = "photo_000001.jpg"
+            image = QImage(100, 100, QImage.Format.Format_RGB32)
+            image.fill(QColor("steelblue"))
+            self.assertTrue(image.save(str(images / filename)))
+            (working / "info_faces.json").write_text(json.dumps({
+                filename: {
+                    "image_type": "group", "face_count": 1, "original_shape": [100, 100],
+                    "faces": [{"bbox": [5, 5, 90, 90], "face_index": 0}],
+                },
+            }), encoding="utf-8")
+            roster = root / "class.list"
+            roster.write_text(json.dumps({"list_id": "A7K3", "students": [
+                {"student_id": "A7K3-S001", "surname": "Иванов", "name": "Иван"},
+            ]}), encoding="utf-8")
+
+            window = MainWindow(working, None, "matches", 1, "", "", roster)
+            window.menu_manager.assign_face_to_cluster = mock.Mock()
+            window.menu_manager._create_cluster_for_face = mock.Mock()
+            try:
+                window.show()
+                window.activateWindow()
+                # Имитируем фокус, выбранный Qt при показе окна до стартового таймера.
+                window.search_bar.setFocus()
+                self.assertTrue(_wait_until(
+                    lambda: window.data_load_thread is None
+                    and window.face_details_widget.currentItem() is not None
+                ))
+                focused = QApplication.focusWidget()
+                self.assertIs(focused, window.image_list_widget)
+                QTest.keyClick(focused, Qt.Key.Key_1)
+                QTest.keyClick(focused, Qt.Key.Key_0)
+                face = window.data_manager.records[filename].faces[0]
+                window.menu_manager.assign_face_to_cluster.assert_called_once_with(filename, 0, face)
+                window.menu_manager._create_cluster_for_face.assert_called_once_with(filename, 0, face)
+                self.assertEqual(window.search_bar.text(), "")
+
+                window.search_bar.setFocus()
+                QTest.keyClicks(window.search_bar, "10")
+                self.assertEqual(window.search_bar.text(), "10")
+                self.assertEqual(window.menu_manager.assign_face_to_cluster.call_count, 1)
+                self.assertEqual(window.menu_manager._create_cluster_for_face.call_count, 1)
+            finally:
+                window.close()
+                self.assertTrue(window.image_loader.wait_for_done(2000))
+                self.app.processEvents()
 
     def test_startup_and_face_panel_use_async_shared_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

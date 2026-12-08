@@ -6,12 +6,29 @@
 """
 
 import logging
+from math import isfinite
 from pathlib import Path
 
-from PySide6.QtWidgets import QMenu, QMessageBox, QInputDialog, QFileDialog, QDialog
-from PySide6.QtCore import Qt, QObject, Slot
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QInputDialog,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QTextEdit,
+)
+from PySide6.QtCore import QEvent, Qt, QObject, Slot
+from PySide6.QtGui import QAction, QKeySequence
 
-from .editor_dialogs import ClusterSelectionDialog, RenameDialog, StudentSelectionDialog, ask_save_changes
+from _common.match_candidate import CANDIDATE_KEY
+from .editor_dialogs import (
+    CREATE_CLUSTER_RESULT, ClusterSelectionDialog, RenameDialog, StudentSelectionDialog, ask_save_changes,
+)
 from .strategies.matches import has_assigned_person
 
 logger = logging.getLogger(__name__)
@@ -20,6 +37,96 @@ class EditorMenuManager(QObject):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
+        self._face_assignment_actions: list[QAction] = []
+
+    def bind_face_shortcuts(self) -> None:
+        """Регистрирует команды панели лиц как горячие клавиши главного окна."""
+        window = self.window
+        if window.mode != "matches" or self._face_assignment_actions:
+            return
+        for text, key, create in (
+            ("Назначить лицу кластер…", Qt.Key.Key_1, False),
+            ("Создать кластер для этого лица…", Qt.Key.Key_0, True),
+        ):
+            action = QAction(text, window)
+            action.setShortcut(QKeySequence(key))
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            action.setAutoRepeat(False)
+            action.triggered.connect(lambda checked=False, create=create: self._run_face_shortcut(create))
+            window.addAction(action)
+            self._face_assignment_actions.append(action)
+
+        QApplication.instance().focusChanged.connect(self._update_face_shortcuts)
+        self._update_face_shortcuts(None, QApplication.focusWidget())
+
+    def _update_face_shortcuts(self, _previous, focused) -> None:
+        """Оставляет цифры для ввода текста и чисел, пока активно поле."""
+        editing = False
+        while focused is not None:
+            if isinstance(focused, (QAbstractSpinBox, QComboBox)) or (
+                isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit))
+                and not focused.isReadOnly()
+            ):
+                editing = True
+                break
+            focused = focused.parentWidget()
+        for action in self._face_assignment_actions:
+            action.setEnabled(not editing)
+
+    def _face_on_current_photo(self, item):
+        """Возвращает адрес и лицо по исходному индексу, записанному в миниатюре."""
+        window = self.window
+        photo_item = window.image_list_widget.currentItem()
+        if item is None or photo_item is None:
+            return None
+        photo_data = photo_item.data(Qt.ItemDataRole.UserRole)
+        filename = photo_data.get("filename") if isinstance(photo_data, dict) else None
+        if not filename:
+            return None
+        record = window.data_manager.records.get(filename)
+        face_index = item.data(Qt.ItemDataRole.UserRole)
+        if record is None or not isinstance(face_index, int) or not 0 <= face_index < len(record.faces):
+            return None
+        return filename, face_index, record, record.faces[face_index]
+
+    @staticmethod
+    def _is_assignable_face(record, face) -> bool:
+        return (
+            record.image_type == "group"
+            and not face.is_trash
+            and face.extra_data.get("matched_portrait_cluster_label") is None
+        )
+
+    def _run_face_shortcut(self, create: bool) -> None:
+        """Запускает выбранную команду только для доступного неопознанного лица."""
+        window = self.window
+        if window.mode != "matches" or window.similar_faces_controller.busy:
+            return
+        item = window.face_details_widget.currentItem()
+        if item is None or not item.isSelected():
+            return
+        selected = self._face_on_current_photo(item)
+        if selected is None:
+            return
+        filename, face_index, record, face = selected
+        if not self._is_assignable_face(record, face):
+            return
+        command = self._create_cluster_for_face if create else self.assign_face_to_cluster
+        command(filename, face_index, face)
+
+    def eventFilter(self, watched, event):
+        """Обрабатывает цифры в открытом меню, где WindowShortcut недоступен."""
+        if event.type() == QEvent.Type.KeyPress and event.modifiers() in (
+            Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier,
+        ):
+            key = QKeySequence(event.key())
+            for action in self._face_assignment_actions:
+                if action.isEnabled() and action.shortcut() == key:
+                    if not event.isAutoRepeat():
+                        watched.close()
+                        action.trigger()
+                    return True
+        return super().eventFilter(watched, event)
 
     @Slot(object)
     def rename_cluster_action(self, item):
@@ -243,19 +350,10 @@ class EditorMenuManager(QObject):
             return
 
         item = w.face_details_widget.itemAt(pos)
-        if not item: return
-
-        current_photo_item = w.image_list_widget.currentItem()
-        if not current_photo_item: return
-        fname = current_photo_item.data(Qt.ItemDataRole.UserRole)["filename"]
-        
-        record = w.data_manager.records.get(fname)
-        if not record: return
-        
-        face_idx = item.data(Qt.ItemDataRole.UserRole)
-        if face_idx is None or face_idx >= len(record.faces): return
-        
-        face = record.faces[face_idx]
+        selected = self._face_on_current_photo(item)
+        if selected is None:
+            return
+        _, _, record, face = selected
         
         target_id = None
         if face.cluster_label is not None:
@@ -263,7 +361,7 @@ class EditorMenuManager(QObject):
         elif face.extra_data.get('matched_portrait_cluster_label') is not None:
             target_id = face.extra_data.get('matched_portrait_cluster_label')
 
-        menu = QMenu()
+        menu = QMenu(w)
         action_open = menu.addAction("📂 Перейти к кластеру")
         
         if target_id is not None:
@@ -273,17 +371,16 @@ class EditorMenuManager(QObject):
             action_open.setEnabled(False)
             action_open.setText("Кластер не определен")
 
-        if (w.mode == 'matches' and record.image_type == 'group' and not face.is_trash
-                and face.extra_data.get('matched_portrait_cluster_label') is None):
+        if w.mode == "matches" and self._is_assignable_face(record, face):
+            # Меню и горячие клавиши работают с одной и той же текущей миниатюрой.
+            w.face_details_widget.setCurrentItem(item)
+            w.face_details_widget.setFocus(Qt.FocusReason.MouseFocusReason)
             menu.addSeparator()
-            menu.addAction("Назначить лицу кластер…").triggered.connect(
-                lambda: self.assign_face_to_cluster(fname, face_idx, face)
-            )
-            menu.addAction("Создать кластер для этого лица…").triggered.connect(
-                lambda: self._create_cluster_for_face(fname, face_idx, face)
-            )
+            menu.addActions(self._face_assignment_actions)
+            menu.installEventFilter(self)
 
         menu.exec(w.face_details_widget.mapToGlobal(pos))
+        menu.deleteLater()
 
     def assign_face_to_cluster(self, filename, face_index, face, parent=None):
         """Назначает указанное лицо без повторного выбора лица на фотографии."""
@@ -291,18 +388,43 @@ class EditorMenuManager(QObject):
         manager = w.data_manager
         if w.mode != 'matches' or w.similar_faces_controller.busy:
             return False
-        dialog = ClusterSelectionDialog(w, parent or w)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        target = dialog.selected_cluster() if accepted else None
+        candidate = face.extra_data.get(CANDIDATE_KEY)
+        revision = getattr(manager, 'candidate_input_revision', None)
+        record = manager.records.get(filename)
+        if not (revision and isinstance(candidate, dict)
+                and candidate.get('input_revision') == revision
+                and type(candidate.get('cluster_label')) is int
+                and isinstance(candidate.get('student_id'), str)
+                and type(candidate.get('distance')) in (float, int)
+                and isfinite(candidate['distance'])):
+            candidate = None
+        finder = getattr(manager, 'nearest_cluster_finder', None)
+        if (finder and record and 0 <= face_index < len(record.faces)
+                and record.faces[face_index] is face and self._is_assignable_face(record, face)):
+            candidate = finder.find(manager, w.similar_faces_controller.index, filename, face_index) or candidate
+        if record and candidate and not face.is_trash and face.extra_data.get('matched_portrait_cluster_label') is None:
+            occupied = has_assigned_person(
+                record, str(candidate['cluster_label']), candidate['student_id'], face_index
+            )
+            dialog = ClusterSelectionDialog(w, parent or w, candidate=candidate, candidate_occupied=occupied)
+        else:
+            dialog = ClusterSelectionDialog(w, parent or w)
+        result = dialog.exec()
+        create_cluster = result == CREATE_CLUSTER_RESULT
+        target = dialog.selected_cluster() if result == QDialog.DialogCode.Accepted else None
         dialog.deleteLater()
-        if not target:
+        if not create_cluster and not target:
             return False
         record = manager.records.get(filename)
         if (w.data_manager is not manager or not record or record.image_type != 'group'
                 or not 0 <= face_index < len(record.faces) or record.faces[face_index] is not face
                 or face.is_trash or face.extra_data.get('matched_portrait_cluster_label') is not None):
-            QMessageBox.warning(parent or w, "Назначение невозможно", "Лицо больше недоступно или уже назначено.")
+            title = "Создание кластера" if create_cluster else "Назначение невозможно"
+            QMessageBox.warning(parent or w, title, "Лицо больше недоступно или уже назначено.")
             return False
+        if create_cluster:
+            return self._create_cluster_for_face(filename, face_index, face, parent=parent)
+
         cid, student_id = str(target['id']), target['student_id']
         current = w._get_cluster_item_data_by_id(cid)
         if not current or current.get('student_id') != student_id:
@@ -324,31 +446,40 @@ class EditorMenuManager(QObject):
         w.similar_faces_controller.start(cid, {filename: face_index}, dialog_parent=parent)
         return True
 
-    def _create_cluster_for_face(self, filename, face_index, face):
+    def _create_cluster_for_face(self, filename, face_index, face, parent=None) -> bool:
+        """Создаёт ручной кластер после выбора свободного ученика."""
         w = self.window
         manager = w.data_manager
+        dialog_parent = parent or w
         students = manager.available_students()
         if not students:
-            QMessageBox.information(w, "Создание кластера", "В списке нет учеников без кластера.")
-            return
-        dialog = StudentSelectionDialog(students, parent=w)
+            QMessageBox.information(dialog_parent, "Создание кластера", "В списке нет учеников без кластера.")
+            return False
+        dialog = StudentSelectionDialog(
+            students, parent=dialog_parent, photo_session=getattr(w, "photo_session", None)
+        )
         dialog.setWindowTitle("Ученик для нового кластера")
-        if dialog.exec() != QDialog.Accepted:
-            return
+        student_id = dialog.selected_student_id() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        dialog.deleteLater()
+        if not student_id:
+            return False
         record = manager.records.get(filename)
-        if (w.data_manager is not manager or not record or face_index >= len(record.faces)
+        if (w.data_manager is not manager or not record or not 0 <= face_index < len(record.faces)
                 or record.faces[face_index] is not face):
-            QMessageBox.warning(w, "Создание кластера", "Выбранное лицо больше недоступно.")
-            return
+            QMessageBox.warning(dialog_parent, "Создание кластера", "Выбранное лицо больше недоступно.")
+            return False
         try:
-            cid = manager.create_manual_person_cluster(filename, face_index, dialog.selected_student_id())
+            cid = manager.create_manual_person_cluster(filename, face_index, student_id)
         except ValueError as exc:
-            QMessageBox.warning(w, "Создание кластера", str(exc))
-            return
+            QMessageBox.warning(dialog_parent, "Создание кластера", str(exc))
+            return False
         w._refresh_left_panel()
         if w.active_cluster_id:
             w._render_gallery(w.active_cluster_id, preserve_state=True)
-        w.similar_faces_controller.start(cid, {filename: face_index})
+        if parent is not None and hasattr(parent, '_load_image'):
+            parent._load_image()
+        w.similar_faces_controller.start(cid, {filename: face_index}, dialog_parent=parent)
+        return True
 
     def _activate_cluster_by_id(self, cluster_id: str):
         w = self.window

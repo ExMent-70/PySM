@@ -93,6 +93,25 @@ QTreeWidget::indicator:indeterminate {
     background-color: #33FF33; border: 1px solid #33FF33;
     width: 16px; height: 16px; margin: 0px; padding: 0px;
 }
+/* Горизонтальные ползунки: нейтральная дорожка и акцент текущего значения. */
+QSlider:horizontal { background-color: transparent; min-height: 22px; }
+QSlider::groove:horizontal { height: 4px; margin: 0 4px; }
+QSlider::groove:horizontal, QSlider::add-page:horizontal {
+    background-color: #1A4A1A; border-radius: 0px;
+}
+QSlider::sub-page:horizontal { background-color: #33FF33; border-radius: 0px; }
+QSlider::handle:horizontal {
+    width: 14px; margin: -5px 0;
+    background-color: #33FF33; border: none; border-radius: 0px;
+}
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:pressed, QSlider::handle:horizontal:focus {
+    background-color: #7AFF7A;
+}
+QSlider::sub-page:horizontal:disabled { background-color: #1A4A1A; }
+QSlider::handle:horizontal:disabled {
+    background-color: #2D7331;
+}
+
 QProgressBar { border: 1px solid #33FF33; text-align: center; color: #33FF33; background-color: #0A0F0A; }
 QProgressBar::chunk { background-color: #1A4A1A; }
 

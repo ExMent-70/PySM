@@ -153,6 +153,13 @@ wf_student_ids_order.{wf_photo_session}_ids_order
 `matched_portrait_cluster_label` и `match_distance`. Если совпадения нет,
 `student_id` равен `null`.
 
+Для каждого сравнивавшегося группового лица с конечной дистанцией `matches`
+записывает `nearest_portrait_candidate`: номер эталонного кластера, его
+`student_id`, дистанцию и служебную метку исходных данных `input_revision`.
+Это подсказка для `cluster_editor`, не назначение; она сохраняется и при
+непрохождении порога. Новый запуск `matches` пересчитывает подсказки, а
+повторная кластеризация портретов в режиме `face` очищает их.
+
 Поля `child_name` и `matched_child_name` удаляются при запуске любого режима,
 включая Cleaning. Значение `student_id: null` сохраняется для кластеров,
 которым требуется ручное назначение. Техническое поле `temp_child_name` режима

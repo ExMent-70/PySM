@@ -35,6 +35,7 @@
 @accentColorSelection = #a4c8eb; /* В светлой теме выделение может быть светлее */
 @accentColorPrimaryBtn = #0e639c;
 @accentColorDangerBtn = #d9534f;
+@accentColorDangerBtnHover = #b52b27;
 
 @bgColorHoverItem = #f0ad4e;
 @textColorHoverItem = #000000;
@@ -83,7 +84,10 @@ QPushButton:checked:hover {
 QPushButton[class~="primary"] { background-color: @accentColorPrimaryBtn; color: @textColorOnAccent; border-color: @accentColorPrimaryBtn; }
 QPushButton[class~="danger"] { background-color: @accentColorDangerBtn; color: @textColorOnAccent; border-color: @accentColorDangerBtn; }
 QPushButton[class~="primary"]:hover { background-color: @accentColorHover; }
-QPushButton[class~="danger"]:hover { background-color: lighten(@accentColorDangerBtn, 20%); }
+QPushButton[class~="danger"]:enabled:hover {
+    background-color: @accentColorDangerBtnHover;
+    border-color: @accentColorDangerBtnHover;
+}
 
 QDialogButtonBox QPushButton { padding: 6px 20px; }
 
@@ -317,6 +321,25 @@ QTreeWidget::indicator:indeterminate {
     width: 16px; height: 16px; margin: 0px; padding: 0px;
 }
 QCheckBox::indicator:checked:hover { background-color: @accentColorHover; }
+
+/* Горизонтальные ползунки: нейтральная дорожка и акцент текущего значения. */
+QSlider:horizontal { background-color: transparent; min-height: 22px; }
+QSlider::groove:horizontal { height: 4px; margin: 0 4px; }
+QSlider::groove:horizontal, QSlider::add-page:horizontal {
+    background-color: @bgColorScrollHandle; border-radius: 2px;
+}
+QSlider::sub-page:horizontal { background-color: @accentColor; border-radius: 2px; }
+QSlider::handle:horizontal {
+    width: 14px; margin: -5px 0;
+    background-color: @accentColor; border: none; border-radius: 7px;
+}
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:pressed, QSlider::handle:horizontal:focus {
+    background-color: @accentColorHover;
+}
+QSlider::sub-page:horizontal:disabled { background-color: @bgColorScrollHandle; }
+QSlider::handle:horizontal:disabled {
+    background-color: @textColorDisabled;
+}
 
 QProgressBar {
     border: 1px solid @borderColor; border-radius: 5px;

@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from PySide6.QtCore import QObject, QPointF, QRect, Signal, Qt
-from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, Signal, Qt
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QMouseEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFrame, QListWidget, QListWidgetItem,
     QStyleOptionViewItem, QWidget,
@@ -20,9 +20,10 @@ from PySide6.QtWidgets import (
 
 from _lib.data_models import Face, ImageRecord
 from _lib.editor_delegates import ClusterItemDelegate, TEXT_COUNT_HEIGHT
-from _lib.editor_dialogs import ClusterSelectionDialog
+from _lib.editor_dialogs import CREATE_CLUSTER_RESULT, ClusterSelectionDialog, StudentSelectionDialog
 from _lib.editor_menus import EditorMenuManager
 from _lib.editor_viewer import ImageViewer
+from _lib.student_roster import StudentRecord
 from pysm_lib.pysm_image_cache import AsyncImageLoader, QtImageCache
 from run_cluster_editor import MainWindow
 
@@ -45,6 +46,53 @@ class ContextAssignmentTests(unittest.TestCase):
         patcher = patch('_lib.editor_dialogs.pysm_context', self.context)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_student_selection_shows_full_shoot_positions_for_current_session(self):
+        window = QWidget()
+        window.photo_session = "STREET"
+        self.addCleanup(window.close)
+        students = (
+            StudentRecord("A7K3-S002", "Петров", "Пётр"),
+            StudentRecord("A7K3-S004", "Соколов", "Иван"),
+        )
+        saved_orders = {
+            "wf_student_ids_order.STREET_ids_order": ["A7K3-S001", "A7K3-S003", "a7k3-s002"],
+            "wf_student_ids_order.SCHOOL_ids_order": ["A7K3-S004", "A7K3-S002"],
+        }
+        self.context.get_structured.side_effect = saved_orders.get
+        dialog = StudentSelectionDialog(students, "A7K3-S004", window)
+        self.context.get_structured.assert_called_once_with("wf_student_ids_order.STREET_ids_order")
+        self.assertEqual(dialog.student_list.item(0).text(), "№ 03 — Петров Пётр [A7K3-S002]")
+        self.assertEqual(dialog.student_list.currentItem().text(), "Соколов Иван [A7K3-S004]")
+        dialog.search.setText("S002")
+        self.assertEqual(dialog.student_list.count(), 1)
+        self.assertEqual(dialog.student_list.currentItem().text(), "№ 03 — Петров Пётр [A7K3-S002]")
+        dialog._accept_selection()
+        self.assertEqual(dialog.selected_student_id(), "A7K3-S002")
+
+        window.photo_session = "SCHOOL"
+        dialog = StudentSelectionDialog(students, parent=window)
+        self.context.get_structured.assert_called_with("wf_student_ids_order.SCHOOL_ids_order")
+        self.assertEqual(dialog.student_list.item(0).text(), "№ 02 — Петров Пётр [A7K3-S002]")
+        self.assertEqual(dialog.student_list.item(1).text(), "№ 01 — Соколов Иван [A7K3-S004]")
+        dialog.reject()
+
+    def test_invalid_or_missing_shoot_order_does_not_block_student_selection(self):
+        window = QWidget()
+        window.photo_session = "STREET"
+        self.addCleanup(window.close)
+        student = StudentRecord("A7K3-S001", "Иванов", "Иван")
+
+        dialog = StudentSelectionDialog([student], parent=window)
+        self.assertEqual(dialog.student_list.item(0).text(), student.display_label)
+        dialog.reject()
+
+        self.context.get_structured.return_value = ["A7K3-S001", "A7K3-S001"]
+        with self.assertLogs("_lib.editor_dialogs", level="WARNING"):
+            dialog = StudentSelectionDialog([student], parent=window)
+        self.assertEqual(dialog.student_list.item(0).text(), student.display_label)
+        dialog._accept_selection()
+        self.assertEqual(dialog.selected_student_id(), student.student_id)
 
     def test_cluster_icon_size_restored_resized_and_saved(self):
         window = QWidget()
@@ -113,6 +161,22 @@ class ContextAssignmentTests(unittest.TestCase):
         self.assertEqual(reopened.size_slider.value(), 32)
         reopened.reject()
         window.close()
+
+    def test_create_button_uses_danger_and_a_separate_dialog_result(self):
+        window = QWidget()
+        self.addCleanup(window.close)
+        window.cluster_list_widget = QListWidget(window)
+        window.image_loader = FakeLoader(window)
+        window.data_manager = SimpleNamespace(get_clusters=lambda: {})
+        dialog = ClusterSelectionDialog(window)
+        self.assertEqual(dialog.create_cluster_button.property('class'), 'danger')
+        self.assertTrue(dialog.create_cluster_button.isEnabled())
+        self.assertIsNone(dialog.selected_cluster())
+        accepted = Mock()
+        dialog.accepted.connect(accepted)
+        dialog.create_cluster_button.click()
+        self.assertEqual(dialog.result(), CREATE_CLUSTER_RESULT)
+        accepted.assert_not_called()
 
     def test_invalid_saved_icon_size_uses_default(self):
         for bad in (None, -1, 100000, '200', True):
@@ -242,7 +306,9 @@ class ContextAssignmentTests(unittest.TestCase):
                 item.setData(Qt.ItemDataRole.UserRole, {'id': cid, 'name': cid, 'student_id': cid})
                 window.cluster_list_widget.addItem(item)
             window.data_manager = SimpleNamespace(get_clusters=lambda: clusters)
-            dialog = ClusterSelectionDialog(window)
+            dialog = ClusterSelectionDialog(
+                window, candidate={'cluster_label': 2, 'student_id': '2', 'distance': 0.4832}
+            )
             deadline = time.monotonic() + 5
             while dialog._channels and time.monotonic() < deadline:
                 self.app.processEvents()
@@ -252,7 +318,49 @@ class ContextAssignmentTests(unittest.TestCase):
                 image = dialog.list_widget.item(row).data(Qt.ItemDataRole.UserRole)['pixmap'].toImage()
                 self.assertFalse(image.isNull())
                 self.assertEqual(image.pixelColor(image.width() // 2, image.height() // 2), color)
-            dialog.reject()
+            self.assertIn('0.4832', dialog.candidate_button.text())
+            self.assertFalse(dialog.candidate_button.icon().isNull())
+            self.assertIsNone(dialog.selected_cluster())
+            dialog.search.setText('3')
+            self.assertTrue(dialog.list_widget.item(0).isHidden())
+            dialog.candidate_button.click()
+            self.assertEqual(dialog.search.text(), '')
+            self.assertEqual(dialog.selected_cluster()['id'], '2')
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+            def double_click(button, mouse_button):
+                center = button.rect().center()
+                event = QMouseEvent(
+                    QEvent.Type.MouseButtonDblClick, QPointF(center),
+                    QPointF(button.mapToGlobal(center)), mouse_button, mouse_button,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(button, event)
+
+            double_click(dialog.candidate_button, Qt.MouseButton.RightButton)
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+            dialog.search.setText('3')
+            dialog.list_widget.setCurrentRow(1)
+            double_click(dialog.candidate_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+            self.assertEqual(dialog.selected_cluster()['id'], '2')
+
+            occupied = ClusterSelectionDialog(window, candidate={
+                'cluster_label': 2, 'student_id': '2', 'distance': 0.4832,
+            }, candidate_occupied=True)
+            self.assertFalse(occupied.candidate_button.isEnabled())
+            double_click(occupied.candidate_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(occupied.result(), QDialog.DialogCode.Rejected)
+            self.assertIsNone(occupied.selected_cluster())
+            occupied.reject()
+
+            manual = ClusterSelectionDialog(window, candidate={
+                'cluster_label': 3, 'student_id': '3', 'distance': 0.1, 'manual': True,
+            })
+            self.assertEqual(manual.candidate_button.text().splitlines()[0], 'Ручной кластер · 0.1000')
+            self.assertIsNone(manual.selected_cluster())
+            double_click(manual.candidate_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(manual.result(), QDialog.DialogCode.Accepted)
+            self.assertEqual(manual.selected_cluster()['id'], '3')
             window.image_loader.cancel_all()
             window.image_loader.wait_for_done(5000)
             window.close()
@@ -261,7 +369,11 @@ class ContextAssignmentTests(unittest.TestCase):
         first, selected = Face([0, 0, 5, 5]), Face([10, 0, 15, 5])
         record = ImageRecord('a.jpg', [first, selected], (100, 100), image_type='group', face_count=2)
         target = {'id': '2', 'student_id': 'A7K3-S001', 'name': 'Иванов'}
-        manager = SimpleNamespace(records={'a.jpg': record})
+        candidate = {'cluster_label': 4, 'student_id': 'A7K3-S003',
+                     'distance': 0.4832, 'input_revision': 'current'}
+        selected.extra_data['nearest_portrait_candidate'] = candidate
+        first.extra_data['nearest_portrait_candidate'] = {**candidate, 'cluster_label': 9}
+        manager = SimpleNamespace(records={'a.jpg': record}, candidate_input_revision='current')
         def assign(_filename, cid, student, index):
             record.faces[index].student_id = student
             record.faces[index].extra_data['matched_portrait_cluster_label'] = int(cid)
@@ -274,18 +386,85 @@ class ContextAssignmentTests(unittest.TestCase):
         dialog = Mock()
         dialog.exec.return_value = QDialog.DialogCode.Accepted
         dialog.selected_cluster.return_value = target
-        with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog):
+        with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog) as chooser:
             result = EditorMenuManager.assign_face_to_cluster(SimpleNamespace(window=window), 'a.jpg', 1, selected)
+        chooser.assert_called_once_with(window, window, candidate=candidate, candidate_occupied=False)
         self.assertTrue(result)
         self.assertIsNone(first.student_id)
         self.assertEqual(selected.student_id, 'A7K3-S001')
         controller.start.assert_called_once_with('2', {'a.jpg': 1}, dialog_parent=None)
 
+    def test_create_from_cluster_selection_uses_original_face_and_respects_cancel(self):
+        window = QWidget()
+        self.addCleanup(window.close)
+        viewer = QWidget(window)
+        viewer._load_image = Mock()
+        filename = 'a.jpg'
+        first, face = Face([0, 0, 5, 5]), Face([10, 0, 15, 5])
+        record = ImageRecord(filename, [first, face], (100, 100), image_type='group', face_count=2)
+        student = StudentRecord("A7K3-S001", "Иванов", "Иван")
+        manager = SimpleNamespace(
+            records={filename: record}, available_students=lambda: (student,),
+            assign_manual_match=Mock(), create_manual_person_cluster=Mock(return_value='6'),
+        )
+        window.mode, window.photo_session, window.data_manager = 'matches', 'STREET', manager
+        window._refresh_left_panel = Mock()
+        window.active_cluster_id = None
+        window.similar_faces_controller = SimpleNamespace(busy=False, start=Mock())
+        menu = EditorMenuManager(window)
+        cluster_dialog = Mock()
+        cluster_dialog.exec.return_value = CREATE_CLUSTER_RESULT
+        student_dialog = Mock()
+        student_dialog.selected_student_id.return_value = student.student_id
+        with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=cluster_dialog), \
+                patch('_lib.editor_menus.StudentSelectionDialog', return_value=student_dialog) as chooser:
+            student_dialog.exec.return_value = QDialog.DialogCode.Rejected
+            self.assertFalse(menu.assign_face_to_cluster(filename, 1, face, parent=viewer))
+            student_dialog.selected_student_id.assert_not_called()
+            manager.create_manual_person_cluster.assert_not_called()
+            window.similar_faces_controller.start.assert_not_called()
+
+            student_dialog.exec.return_value = QDialog.DialogCode.Accepted
+            self.assertTrue(menu.assign_face_to_cluster(filename, 1, face, parent=viewer))
+            chooser.assert_called_with((student,), parent=viewer, photo_session='STREET')
+            manager.create_manual_person_cluster.assert_called_once_with(filename, 1, student.student_id)
+            manager.assign_manual_match.assert_not_called()
+            cluster_dialog.selected_cluster.assert_not_called()
+            viewer._load_image.assert_called_once_with()
+            window.similar_faces_controller.start.assert_called_once_with('6', {filename: 1}, dialog_parent=viewer)
+
+    def test_assignment_dialog_prefers_the_live_candidate(self):
+        window = QWidget()
+        self.addCleanup(window.close)
+        face = Face([0, 0, 5, 5], extra_data={'nearest_portrait_candidate': {
+            'cluster_label': 2, 'student_id': 'A7K3-S002',
+            'distance': 0.5, 'input_revision': 'current',
+        }})
+        record = ImageRecord('a.jpg', [face], (100, 100), image_type='group', face_count=1)
+        candidate = {'cluster_label': 3, 'student_id': 'A7K3-S003', 'distance': 0.1, 'manual': True}
+        manager = SimpleNamespace(records={'a.jpg': record}, candidate_input_revision='current',
+                                  nearest_cluster_finder=SimpleNamespace(find=Mock(return_value=candidate)))
+        window.mode, window.data_manager = 'matches', manager
+        window.similar_faces_controller = SimpleNamespace(busy=False, index=object())
+        menu = EditorMenuManager(window)
+        dialog = Mock()
+        dialog.exec.return_value = QDialog.DialogCode.Rejected
+        with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog) as chooser:
+            self.assertFalse(menu.assign_face_to_cluster('a.jpg', 0, face))
+        manager.nearest_cluster_finder.find.assert_called_once_with(
+            manager, window.similar_faces_controller.index, 'a.jpg', 0
+        )
+        chooser.assert_called_once_with(window, window, candidate=candidate, candidate_occupied=False)
+
     def test_duplicate_is_not_assigned(self):
         known = Face([0, 0, 5, 5], student_id='A7K3-S001', extra_data={'matched_portrait_cluster_label': 2})
         unknown = Face([10, 0, 15, 5])
         record = ImageRecord('a.jpg', [known, unknown], (100, 100), image_type='group', face_count=2)
-        manager = SimpleNamespace(records={'a.jpg': record}, assign_manual_match=Mock())
+        candidate = {'cluster_label': 2, 'student_id': 'A7K3-S001',
+                     'distance': 0.4832, 'input_revision': 'current'}
+        unknown.extra_data['nearest_portrait_candidate'] = candidate
+        manager = SimpleNamespace(records={'a.jpg': record}, assign_manual_match=Mock(),
+                                  candidate_input_revision='current')
         target = {'id': '2', 'student_id': 'A7K3-S001', 'name': 'Иванов'}
         window = SimpleNamespace(mode='matches', data_manager=manager,
                                  similar_faces_controller=SimpleNamespace(busy=False),
@@ -293,23 +472,29 @@ class ContextAssignmentTests(unittest.TestCase):
         dialog = Mock()
         dialog.exec.return_value = QDialog.DialogCode.Accepted
         dialog.selected_cluster.return_value = target
-        with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog), \
+        with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog) as chooser, \
              patch('_lib.editor_menus.QMessageBox.information'):
             result = EditorMenuManager.assign_face_to_cluster(SimpleNamespace(window=window), 'a.jpg', 1, unknown)
         self.assertFalse(result)
+        chooser.assert_called_once_with(window, window, candidate=candidate, candidate_occupied=True)
         manager.assign_manual_match.assert_not_called()
 
     def test_cancel_keeps_face_unchanged(self):
         face = Face([0, 0, 5, 5])
+        face.extra_data['nearest_portrait_candidate'] = {
+            'cluster_label': 2, 'student_id': 'A7K3-S001',
+            'distance': 0.4832, 'input_revision': 'stale',
+        }
         manager = SimpleNamespace(records={'a.jpg': ImageRecord(
             'a.jpg', [face], (100, 100), image_type='group', face_count=1)},
-            assign_manual_match=Mock())
+             assign_manual_match=Mock(), candidate_input_revision='current')
         window = SimpleNamespace(mode='matches', data_manager=manager,
                                  similar_faces_controller=SimpleNamespace(busy=False))
         dialog = Mock()
         dialog.exec.return_value = QDialog.DialogCode.Rejected
-        with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog):
+        with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog) as chooser:
             result = EditorMenuManager.assign_face_to_cluster(SimpleNamespace(window=window), 'a.jpg', 0, face)
+        chooser.assert_called_once_with(window, window)
         self.assertFalse(result)
         manager.assign_manual_match.assert_not_called()
         self.assertIsNone(face.student_id)

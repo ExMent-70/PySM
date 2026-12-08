@@ -7,8 +7,10 @@ import numpy as np
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
+from _common.match_candidate import CANDIDATE_KEY, candidate_input_revision
 from .data_models import ImageRecord, Face
 from .json_io import atomic_write_bundle, json_writer
+from .nearest_cluster import NearestClusterFinder
 from .student_roster import StudentRecord, StudentRoster, load_student_roster
 from .strategies import get_strategy
 
@@ -30,6 +32,8 @@ class ClusterDataManager:
 
         # Основное хранилище данных: {filename: ImageRecord}
         self.records: Dict[str, ImageRecord] = dict()
+        self.candidate_input_revision: Optional[str] = None
+        self.nearest_cluster_finder = NearestClusterFinder()
         self.last_error = ""
         
         # Список новых пустых кластеров (созданных кнопкой "Создать кластер")
@@ -65,6 +69,8 @@ class ClusterDataManager:
     def load_data(self) -> tuple[bool, str]:
         """Загружает JSON. Векторы больше не загружаются в память при старте!"""
         self.strategy.invalidate_cache()
+        self.candidate_input_revision = None
+        self.nearest_cluster_finder = NearestClusterFinder()
         if not self.info_json_path.exists():
             return False, f"Файл не найден: {self.info_json_path}"
 
@@ -96,10 +102,16 @@ class ClusterDataManager:
         self.manual_covers.clear()
         self._has_unsaved_covers = False
 
-        if self.strategy.mode_name == 'matches' and self.reference_dir != self.working_dir:
-            self._load_reference_clusters()
-
         if self.strategy.mode_name == 'matches':
+            reference_data = data
+            if self.reference_dir != self.working_dir:
+                reference_data = self._load_reference_clusters()
+            if reference_data is not None and any(
+                CANDIDATE_KEY in face.extra_data for record in parsed_records.values() for face in record.faces
+            ):
+                self.candidate_input_revision = candidate_input_revision(
+                    self.working_dir, self.reference_dir, reference_data
+                )
             portraits = {}
             portrait_students = {}
             for record in self.records.values():
@@ -127,10 +139,11 @@ class ClusterDataManager:
         self.embeddings_dir = self.working_dir / "_Embeddings"
         logger.info(f"Switched working session to: {self.working_dir}")
 
-    def _load_reference_clusters(self):
+    def _load_reference_clusters(self) -> Optional[dict]:
+        """Добавляет внешние портреты и возвращает JSON для проверки подсказок."""
         ref_json = self.reference_dir / "info_faces.json"
         if not ref_json.exists(): 
-            return
+            return None
 
         try:
             with open(ref_json, 'r', encoding='utf-8') as f:
@@ -148,9 +161,11 @@ class ClusterDataManager:
                         face.extra_data['is_reference'] = True
                     
                     self.records[filename] = record
-                    
+                return data
+
         except Exception as e:
             logger.error(f"Error loading reference JSON: {e}")
+            return None
 
     def get_clusters(self, mode_config: Dict = None) -> Dict[str, List[Face]]:
         clusters = self.strategy.get_clusters(self.records)
