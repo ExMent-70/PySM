@@ -24,7 +24,7 @@
 @textColor = #E0E0E0;
 @textColorSecondary = #00C7BD;
 @textColorDisabled = #707070;
-@textColorOnAccent = #ffffff;
+@textColorOnAccent = #111E20;
 @textColorGroupBoxTitle = #E0E0E0;
 
 @borderColor = #4A4A4A;

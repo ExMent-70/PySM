@@ -29,16 +29,16 @@
 @borderColorDirty = #d9534f;
 @borderColorTooltip = #a0a0a0;
 
-@accentColor = #0078d7;
+@accentColor = #0076D3;
 @accentColorHover = #008ae6;
 @accentColorPressed = #a4c8eb;
 @accentColorSelection = #a4c8eb; /* В светлой теме выделение может быть светлее */
 @accentColorPrimaryBtn = #0e639c;
-@accentColorDangerBtn = #d9534f;
+@accentColorDangerBtn = #C53935;
 @accentColorDangerBtnHover = #b52b27;
 
-@bgColorHoverItem = #f0ad4e;
-@textColorHoverItem = #000000;
+@bgColorHoverItem = #E5F1FA;
+@textColorHoverItem = #24394E;
 
 /* --- [1] ГЛОБАЛЬНЫЕ И ОСНОВНЫЕ СТИЛИ --- */
 QWidget {

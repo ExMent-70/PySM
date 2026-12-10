@@ -138,6 +138,10 @@ VALUE_TYPES = [
     VALUE_TYPE_JSON,
 ]
 
+LOG_FORMAT_FULL = "full"
+LOG_FORMAT_COMPACT = "compact"
+LOG_FORMATS = [LOG_FORMAT_FULL, LOG_FORMAT_COMPACT]
+
 
 # ==============================================================================
 # 3. Модели результата проверки
@@ -240,6 +244,17 @@ def get_config() -> Namespace:
         help=(
             "Если указано, удалить проверенную переменную из контекста "
             "после вычисления условия."
+        ),
+    )
+
+    parser.add_argument(
+        "--log-format",
+        type=str,
+        default=LOG_FORMAT_FULL,
+        choices=LOG_FORMATS,
+        help=(
+            "Формат отчёта об условии: full — подробный, "
+            "compact — одна строка с иконкой результата под заголовком."
         ),
     )
 
@@ -652,6 +667,52 @@ def log_condition_report(
         )
 
 
+def log_compact_condition(
+    variable_name: str,
+    actual_value: Any,
+    operator: str,
+    comparison_value: str,
+    result: ConditionResult,
+) -> None:
+    """Выводит условие одной HTML-безопасной строкой с иконкой результата."""
+    logger.info("<b>ПРОВЕРКА УСЛОВИЯ ОПРЕДЕЛЕННОГО ПОЛЬЗОВАТЕЛЕМ...</b>")
+
+    if result.warning:
+        logger.warning("%s %s", icon_warning, escape(result.warning))
+
+    safe_variable = escape(variable_name)
+    safe_operator = escape(operator)
+    result_icon = icon_ok if result.is_true else icon_error
+
+    if operator in {OP_EXISTS, OP_NOT_EXISTS}:
+        logger.info(
+            "%s Условие: <b>%s</b> <b>%s</b>",
+            result_icon,
+            safe_variable,
+            safe_operator,
+        )
+        return
+
+    if operator in {OP_EMPTY, OP_NOT_EMPTY}:
+        logger.info(
+            "%s Условие: <b>%s</b> [<i>%s</i>] <b>%s</b>",
+            result_icon,
+            safe_variable,
+            html_value(actual_value),
+            safe_operator,
+        )
+        return
+
+    logger.info(
+        "%s Условие: <b>%s</b> [<i>%s</i>] <b>%s</b> [<i>%s</i>]",
+        result_icon,
+        safe_variable,
+        html_value(actual_value),
+        safe_operator,
+        html_value(comparison_value),
+    )
+
+
 # ==============================================================================
 # 10. Основная логика
 # ==============================================================================
@@ -722,24 +783,34 @@ def main() -> None:
 
     target_id = then_instance_id if condition_result.is_true else else_instance_id
 
-    log_condition_report(
-        variable_name=variable_name,
-        actual_value=actual_value,
-        variable_exists=variable_exists,
-        operator=config.if_operator,
-        comparison_value=config.if_comparison_value,
-        value_type=config.if_value_type,
-        result=condition_result,
-        target_id=target_id,
-    )
+    if config.log_format == LOG_FORMAT_COMPACT:
+        log_compact_condition(
+            variable_name=variable_name,
+            actual_value=actual_value,
+            operator=config.if_operator,
+            comparison_value=config.if_comparison_value,
+            result=condition_result,
+        )
+    else:
+        log_condition_report(
+            variable_name=variable_name,
+            actual_value=actual_value,
+            variable_exists=variable_exists,
+            operator=config.if_operator,
+            comparison_value=config.if_comparison_value,
+            value_type=config.if_value_type,
+            result=condition_result,
+            target_id=target_id,
+        )
 
     if config.clear_variable:
         if variable_name.strip():
-            logger.info(
-                "%s Очистка переменной: <b>%s</b>",
-                icon_delete,
-                escape(variable_name),
-            )
+            if config.log_format == LOG_FORMAT_FULL:
+                logger.info(
+                    "%s Очистка переменной: <b>%s</b>",
+                    icon_delete,
+                    escape(variable_name),
+                )
             remove_context_value(pysm_context, variable_name)
         else:
             logger.warning(
@@ -750,10 +821,11 @@ def main() -> None:
     if target_id:
         try:
             pysm_context.set_next_script(target_id)
-            logger.info(
-                "\n%s Порядок выполнения скриптов изменён",
-                icon_play,
-            )
+            if config.log_format == LOG_FORMAT_FULL:
+                logger.info(
+                    "\n%s Порядок выполнения скриптов изменён",
+                    icon_play,
+                )
         except Exception as e:
             logger.error(
                 "КРИТИЧЕСКАЯ ОШИБКА при отправке команды перехода: %s",
@@ -761,7 +833,10 @@ def main() -> None:
             )
             sys.exit(1)
 
-    elif not condition_result.is_true:
+    elif (
+        not condition_result.is_true
+        and config.log_format == LOG_FORMAT_FULL
+    ):
         logger.info(
             "%s Ветка 'Else' не определена. "
             "Выполнение будет продолжено по умолчанию.",

@@ -30,7 +30,7 @@
 @borderColorDirty = #d9534f;
 @borderColorTooltip = #cccccc;
 
-@accentColor = #0078d7;
+@accentColor = #0076D3;
 @accentColorHover = #008ae6;
 @accentColorPressed = #005a9e;
 

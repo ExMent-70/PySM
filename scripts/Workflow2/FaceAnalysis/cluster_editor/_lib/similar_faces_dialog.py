@@ -1,7 +1,7 @@
 """Пакетная визуальная проверка похожих лиц перед назначением."""
 
 from PySide6.QtCore import QEvent, QRect, QSize, Qt, Slot
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QPushButton, QStyle, QStyleOptionButton, QVBoxLayout,
@@ -163,12 +163,16 @@ class SimilarFacesDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
         self.accept_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.accept_button.setText("Назначить выбранные")
+        self.accept_button.setToolTip("Назначить отмеченные лица (1)")
         _style_primary_button(self.accept_button)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         controls.addWidget(buttons)
         layout.addLayout(controls)
+        self._accept_shortcut = QShortcut(QKeySequence(Qt.Key.Key_1), self)
+        self._accept_shortcut.setAutoRepeat(False)
+        self._accept_shortcut.activated.connect(self.accept_button.click)
         self.image_loader.imageReady.connect(self._image_ready)
         self._populate()
 
@@ -235,6 +239,8 @@ class SimilarFacesDialog(QDialog):
         if self._initial_selection_pending and not self._updating and not waiting:
             self._initial_selection_pending = False
             self.select_all()
+            if self.accept_button.isEnabled():
+                self.accept_button.setFocus(Qt.FocusReason.OtherFocusReason)
             return
         selected = len(self.selected_hits())
         self.status.setText(f"Выбрано фотографий: {selected}")
@@ -242,7 +248,9 @@ class SimilarFacesDialog(QDialog):
                                  "Двойной щелчок — открыть фото")
         self.select_all_button.setEnabled(waiting == 0)
         self.list_widget.setEnabled(waiting == 0)
-        self.accept_button.setEnabled(waiting == 0 and selected > 0)
+        can_accept = waiting == 0 and selected > 0
+        self.accept_button.setEnabled(can_accept)
+        self._accept_shortcut.setEnabled(can_accept)
 
     def select_all(self):
         """Отмечает лучшего доступного кандидата для каждого снимка."""

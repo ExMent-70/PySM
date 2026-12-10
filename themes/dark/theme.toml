@@ -23,9 +23,9 @@ markup_fio = "background-color: #3e1f1f; border-color: #8e1519; color: #ffa198;"
 
 runner_info = "color: #8b949e; font-style: italic;"
 script_arg_value = "color: #79c0ff;"
-script_description = "color: #c9d1d9; background-color: #1f6feb; font-size: 10pt; padding: 10px;"
+script_description = "color: #dbe0e6; background-color: #32373f; font-size: 10pt; padding: 10px;"
 script_error_block = "color: #ffffff; background-color: #8e1519; font-weight: bold;"
-script_header_block = "color: #ffffff; background-color: #238636; font-weight: bold;"
+script_header_block = "color: #DCE8F4; background-color: #26384A; font-weight: bold;"
 script_info = "color: #8b949e; font-family: 'Courier New', monospace;"
 script_stderr = "color: #ff7b72;"
 script_stdout = "color: #c9d1d9;"
@@ -36,8 +36,8 @@ set_info = "color: #79c0ff;"
 # Статусы: Темные подложки, яркий текст
 status_error = "background-color: #3e1f1f; color: #ff7b72;"
 status_pending = "background-color: transparent; color: #8b949e;"
-status_running = "background-color: #1f3625; color: #3fb950;"
-status_skipped = "background-color: #161b22; color: #6e7681;"
+status_running = "background-color: #22364B; color: #BFDFFF;"
+status_skipped = "background-color: #161b22; color: #7F8690;"
 status_success = "background-color: transparent; color: #3fb950;"
 
 # Таблицы: Чередование очень темных цветов

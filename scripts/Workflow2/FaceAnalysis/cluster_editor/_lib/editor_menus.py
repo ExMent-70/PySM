@@ -402,13 +402,16 @@ class EditorMenuManager(QObject):
         if (finder and record and 0 <= face_index < len(record.faces)
                 and record.faces[face_index] is face and self._is_assignable_face(record, face)):
             candidate = finder.find(manager, w.similar_faces_controller.index, filename, face_index) or candidate
+        source_face = (filename, tuple(face.bbox))
         if record and candidate and not face.is_trash and face.extra_data.get('matched_portrait_cluster_label') is None:
             occupied = has_assigned_person(
                 record, str(candidate['cluster_label']), candidate['student_id'], face_index
             )
-            dialog = ClusterSelectionDialog(w, parent or w, candidate=candidate, candidate_occupied=occupied)
+            dialog = ClusterSelectionDialog(
+                w, parent or w, source_face=source_face, candidate=candidate, candidate_occupied=occupied
+            )
         else:
-            dialog = ClusterSelectionDialog(w, parent or w)
+            dialog = ClusterSelectionDialog(w, parent or w, source_face=source_face)
         result = dialog.exec()
         create_cluster = result == CREATE_CLUSTER_RESULT
         target = dialog.selected_cluster() if result == QDialog.DialogCode.Accepted else None

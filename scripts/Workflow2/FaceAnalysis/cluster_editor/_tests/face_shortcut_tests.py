@@ -1,23 +1,27 @@
-"""Проверки клавиш ручного назначения лиц в главном окне."""
+"""Проверки клавиш ручного назначения лиц в главном окне и диалогах."""
 
 import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
+from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication, QDialog, QLineEdit, QListWidget, QListWidgetItem, QMenu, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from _lib.data_models import Face, ImageRecord
+from _lib.editor_dialogs import CREATE_CLUSTER_RESULT, ClusterSelectionDialog
 from _lib.editor_menus import EditorMenuManager
+from _lib.similar_faces import FaceAddress, SimilarFace
+from _lib.similar_faces_dialog import SimilarFacesDialog
 
 
 class FaceShortcutTests(unittest.TestCase):
@@ -90,6 +94,7 @@ class FaceShortcutTests(unittest.TestCase):
         manager.assign_face_to_cluster.assert_not_called()
         manager._create_cluster_for_face.assert_not_called()
 
+
     def test_digits_stay_in_editor_fields_and_modal_dialogs(self):
         window, manager, _, unknown = self.open_window()
         window.search.setFocus()
@@ -137,3 +142,105 @@ class FaceShortcutTests(unittest.TestCase):
         self.assertEqual(manager._face_assignment_actions, [])
         QTest.keyClick(window.image_list_widget, Qt.Key.Key_1)
         manager.assign_face_to_cluster.assert_not_called()
+
+
+class ShortcutTestLoader(QObject):
+    imageReady = Signal(object)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.request = Mock()
+        self.cancel = Mock()
+
+
+class FaceDialogShortcutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        context_patch = patch("_lib.editor_dialogs.IS_MANAGED_RUN", False)
+        context_patch.start()
+        self.addCleanup(context_patch.stop)
+
+    def show_dialog(self, dialog):
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.activateWindow()
+        self.app.processEvents()
+        return dialog
+
+    def open_cluster_dialog(self, *, candidate=True, occupied=False):
+        window = QWidget()
+        self.addCleanup(window.deleteLater)
+        window.image_loader = ShortcutTestLoader(window)
+        window.cluster_list_widget = QListWidget(window)
+        window.data_manager = SimpleNamespace(get_clusters=lambda: {"2": [Face([])]})
+        item = QListWidgetItem(window.cluster_list_widget)
+        item.setData(Qt.ItemDataRole.UserRole, {
+            "id": "2", "name": "Иванов Иван", "student_id": "AB01-S002",
+        })
+        return self.show_dialog(ClusterSelectionDialog(
+            window, candidate={"cluster_label": 2, "student_id": "AB01-S002", "distance": 0.15} if candidate else None,
+            candidate_occupied=occupied,
+        ))
+
+    def test_cluster_digits_type_in_search_then_zero_uses_create_action(self):
+        dialog = self.open_cluster_dialog()
+        dialog.search.setFocus()
+        QTest.keyClicks(dialog.search, "10")
+        self.assertEqual(dialog.search.text(), "10")
+        self.assertTrue(dialog.isVisible())
+
+        dialog.list_widget.setFocus()
+        QTest.keyClick(dialog.list_widget, Qt.Key.Key_0, Qt.KeyboardModifier.KeypadModifier)
+        self.assertEqual(dialog.result(), CREATE_CLUSTER_RESULT)
+        self.assertFalse(dialog.isVisible())
+
+    def test_cluster_one_confirms_candidate_even_if_hidden_by_search(self):
+        dialog = self.open_cluster_dialog()
+        dialog.search.setText("Петров")
+        self.assertTrue(dialog.list_widget.item(0).isHidden())
+        dialog.list_widget.setFocus()
+        QTest.keyClick(dialog.list_widget, Qt.Key.Key_1)
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(dialog.selected_cluster()["id"], "2")
+
+    def test_cluster_one_does_not_confirm_when_candidate_is_unavailable(self):
+        for candidate, occupied in ((False, False), (True, True)):
+            with self.subTest(candidate=candidate, occupied=occupied):
+                dialog = self.open_cluster_dialog(candidate=candidate, occupied=occupied)
+                dialog.list_widget.setFocus()
+                QTest.keyClick(dialog.list_widget, Qt.Key.Key_1)
+                self.assertTrue(dialog.isVisible())
+                self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+                dialog.reject()
+
+    def test_similar_faces_focus_and_shortcut_wait_for_available_selection(self):
+        window = QWidget()
+        self.addCleanup(window.deleteLater)
+        loader = ShortcutTestLoader(window)
+        hits = [SimilarFace(FaceAddress(name, 0, 0), 0.1) for name in ("a.jpg", "b.jpg")]
+        entries = [(hit, Face([10, 10, 40, 40]), Path(hit.address.filename), (100, 100)) for hit in hits]
+        dialog = self.show_dialog(SimilarFacesDialog(
+            entries, "Иванов Иван", window, image_cache=object(), image_loader=loader,
+        ))
+        self.assertFalse(dialog.accept_button.isEnabled())
+        QTest.keyClick(dialog, Qt.Key.Key_1)
+        self.assertTrue(dialog.isVisible())
+        for call in loader.request.call_args_list:
+            qimage = QImage(30, 30, QImage.Format.Format_RGB32)
+            qimage.fill(Qt.GlobalColor.gray)
+            loader.imageReady.emit(SimpleNamespace(channel=call.kwargs["channel"], image=qimage))
+        self.assertTrue(dialog.accept_button.hasFocus())
+        self.assertEqual(dialog.selected_hits(), hits)
+
+        dialog.clear_selection()
+        dialog.list_widget.setFocus()
+        QTest.keyClick(dialog.list_widget, Qt.Key.Key_1)
+        self.assertTrue(dialog.isVisible())
+        dialog.list_widget.item(1).setCheckState(Qt.CheckState.Checked)
+        QTest.keyClick(dialog.list_widget, Qt.Key.Key_1, Qt.KeyboardModifier.KeypadModifier)
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(dialog.selected_hits(), [hits[1]])

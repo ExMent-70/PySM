@@ -12,9 +12,9 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, Signal, Qt
-from PySide6.QtGui import QColor, QFontMetrics, QImage, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QMouseEvent, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFrame, QListWidget, QListWidgetItem,
+    QApplication, QDialog, QDialogButtonBox, QFrame, QLabel, QListWidget, QListWidgetItem,
     QStyleOptionViewItem, QWidget,
 )
 
@@ -287,11 +287,13 @@ class ContextAssignmentTests(unittest.TestCase):
             photo.fill(QColor('black'))
             painter = QPainter(photo)
             painter.fillRect(20, 20, 40, 40, QColor('red'))
+            painter.fillRect(72, 20, 40, 40, QColor('blue'))
             painter.fillRect(120, 20, 40, 40, QColor('green'))
             painter.end()
             self.assertTrue(photo.save(str(path)))
             window = QWidget()
             window.cluster_list_widget = QListWidget(window)
+            window.working_images_dir = root
             window.image_cache = QtImageCache(root / 'cache', memory_limit_bytes=1_000_000)
             window.image_loader = AsyncImageLoader(window.image_cache, max_threads=2)
             window._get_image_path = lambda _filename: path
@@ -303,11 +305,16 @@ class ContextAssignmentTests(unittest.TestCase):
                 face.filename = path.name
                 clusters[cid] = [face]
                 item = QListWidgetItem()
-                item.setData(Qt.ItemDataRole.UserRole, {'id': cid, 'name': cid, 'student_id': cid})
+                name = 'Иванов Иван' if cid == '2' else 'Петров Пётр'
+                item.setData(Qt.ItemDataRole.UserRole, {
+                    'id': cid, 'name': f'{cid}-{name} [{cid}]', 'student_id': cid,
+                })
                 window.cluster_list_widget.addItem(item)
             window.data_manager = SimpleNamespace(get_clusters=lambda: clusters)
+            source_face = (path.name, (72, 20, 112, 60))
             dialog = ClusterSelectionDialog(
-                window, candidate={'cluster_label': 2, 'student_id': '2', 'distance': 0.4832}
+                window, source_face=source_face,
+                candidate={'cluster_label': 2, 'student_id': '2', 'distance': 0.4832},
             )
             deadline = time.monotonic() + 5
             while dialog._channels and time.monotonic() < deadline:
@@ -318,8 +325,37 @@ class ContextAssignmentTests(unittest.TestCase):
                 image = dialog.list_widget.item(row).data(Qt.ItemDataRole.UserRole)['pixmap'].toImage()
                 self.assertFalse(image.isNull())
                 self.assertEqual(image.pixelColor(image.width() // 2, image.height() // 2), color)
-            self.assertIn('0.4832', dialog.candidate_button.text())
-            self.assertFalse(dialog.candidate_button.icon().isNull())
+            header = dialog.findChild(QFrame, 'clusterSelectionHeader')
+            self.assertEqual(dialog.windowTitle(), 'Выбор кластера')
+            self.assertEqual(header.layout().itemAt(0).widget().text(), 'Выберите кластер для этого лица.')
+            source_frame = dialog.findChild(QFrame, 'clusterSelectionSourceFace')
+            self.assertIs(header.layout().itemAt(1).widget(), source_frame)
+            self.assertIs(header.layout().itemAt(2).widget(), dialog.candidate_button)
+            self.assertEqual(source_frame.layout().itemAt(1).widget().text(), 'Неопознанное лицо')
+            palette = dialog.create_cluster_button.palette()
+            danger_color = palette.color(QPalette.ColorRole.Button).name()
+            text_color = palette.color(QPalette.ColorRole.ButtonText).name()
+            self.assertIn(f'background-color: {danger_color};', source_frame.styleSheet())
+            self.assertIn(f'border: 1px solid {danger_color};', source_frame.styleSheet())
+            self.assertIn(f'color: {text_color}; background: transparent;', source_frame.styleSheet())
+            source = source_frame.layout().itemAt(0).widget().pixmap().toImage()
+            self.assertFalse(source.isNull())
+            self.assertEqual(source.pixelColor(source.width() // 2, source.height() // 2), QColor('blue'))
+            footer = dialog.layout().itemAt(dialog.layout().count() - 1).layout()
+            slider_position = footer.indexOf(dialog.size_slider)
+            self.assertGreater(slider_position, footer.indexOf(dialog.create_cluster_button))
+            self.assertIs(footer.itemAt(slider_position + 1).widget(), dialog.size_label)
+            self.assertIs(footer.itemAt(slider_position + 2).widget(), dialog.findChild(QDialogButtonBox))
+
+            labels = {label.text(): label for label in dialog.candidate_button.findChildren(QLabel)}
+            self.assertFalse(labels['Ближайший эталон ·'].font().bold())
+            self.assertTrue(labels['0.4832'].font().bold())
+            self.assertTrue(labels['Иванов Иван'].font().bold())
+            self.assertTrue(all(
+                label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                for label in labels.values()
+            ))
+            self.assertFalse(labels[''].pixmap().isNull())
             self.assertIsNone(dialog.selected_cluster())
             dialog.search.setText('3')
             self.assertTrue(dialog.list_widget.item(0).isHidden())
@@ -356,11 +392,16 @@ class ContextAssignmentTests(unittest.TestCase):
             manual = ClusterSelectionDialog(window, candidate={
                 'cluster_label': 3, 'student_id': '3', 'distance': 0.1, 'manual': True,
             })
-            self.assertEqual(manual.candidate_button.text().splitlines()[0], 'Ручной кластер · 0.1000')
+            self.assertIn('Ручной кластер: Петров Пётр', manual.candidate_button.accessibleName())
             self.assertIsNone(manual.selected_cluster())
             double_click(manual.candidate_button, Qt.MouseButton.LeftButton)
             self.assertEqual(manual.result(), QDialog.DialogCode.Accepted)
             self.assertEqual(manual.selected_cluster()['id'], '3')
+
+            without_candidate = ClusterSelectionDialog(window, source_face=source_face)
+            self.assertIsNone(without_candidate.candidate_button)
+            self.assertIsNotNone(without_candidate.findChild(QFrame, 'clusterSelectionSourceFace'))
+            without_candidate.reject()
             window.image_loader.cancel_all()
             window.image_loader.wait_for_done(5000)
             window.close()
@@ -388,7 +429,10 @@ class ContextAssignmentTests(unittest.TestCase):
         dialog.selected_cluster.return_value = target
         with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog) as chooser:
             result = EditorMenuManager.assign_face_to_cluster(SimpleNamespace(window=window), 'a.jpg', 1, selected)
-        chooser.assert_called_once_with(window, window, candidate=candidate, candidate_occupied=False)
+        chooser.assert_called_once_with(
+            window, window, source_face=('a.jpg', tuple(selected.bbox)),
+            candidate=candidate, candidate_occupied=False,
+        )
         self.assertTrue(result)
         self.assertIsNone(first.student_id)
         self.assertEqual(selected.student_id, 'A7K3-S001')
@@ -454,7 +498,10 @@ class ContextAssignmentTests(unittest.TestCase):
         manager.nearest_cluster_finder.find.assert_called_once_with(
             manager, window.similar_faces_controller.index, 'a.jpg', 0
         )
-        chooser.assert_called_once_with(window, window, candidate=candidate, candidate_occupied=False)
+        chooser.assert_called_once_with(
+            window, window, source_face=('a.jpg', tuple(face.bbox)),
+            candidate=candidate, candidate_occupied=False,
+        )
 
     def test_duplicate_is_not_assigned(self):
         known = Face([0, 0, 5, 5], student_id='A7K3-S001', extra_data={'matched_portrait_cluster_label': 2})
@@ -476,7 +523,10 @@ class ContextAssignmentTests(unittest.TestCase):
              patch('_lib.editor_menus.QMessageBox.information'):
             result = EditorMenuManager.assign_face_to_cluster(SimpleNamespace(window=window), 'a.jpg', 1, unknown)
         self.assertFalse(result)
-        chooser.assert_called_once_with(window, window, candidate=candidate, candidate_occupied=True)
+        chooser.assert_called_once_with(
+            window, window, source_face=('a.jpg', tuple(unknown.bbox)),
+            candidate=candidate, candidate_occupied=True,
+        )
         manager.assign_manual_match.assert_not_called()
 
     def test_cancel_keeps_face_unchanged(self):
@@ -494,7 +544,7 @@ class ContextAssignmentTests(unittest.TestCase):
         dialog.exec.return_value = QDialog.DialogCode.Rejected
         with patch('_lib.editor_menus.ClusterSelectionDialog', return_value=dialog) as chooser:
             result = EditorMenuManager.assign_face_to_cluster(SimpleNamespace(window=window), 'a.jpg', 0, face)
-        chooser.assert_called_once_with(window, window)
+        chooser.assert_called_once_with(window, window, source_face=('a.jpg', tuple(face.bbox)))
         self.assertFalse(result)
         manager.assign_manual_match.assert_not_called()
         self.assertIsNone(face.student_id)

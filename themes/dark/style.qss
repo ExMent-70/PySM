@@ -37,8 +37,8 @@
 @accentColorDangerBtn = #992222;
 @accentColorDangerBtnHover = #781b1b;
 
-@bgColorHoverItem = #f0ad4e;
-@textColorHoverItem = #000000;
+@bgColorHoverItem = #343F4F;
+@textColorHoverItem = #E0E7EF;
 
 /* --- [1] ГЛОБАЛЬНЫЕ И ОСНОВНЫЕ СТИЛИ --- */
 QWidget {

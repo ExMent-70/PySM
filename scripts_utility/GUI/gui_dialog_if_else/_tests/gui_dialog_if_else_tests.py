@@ -43,6 +43,7 @@ def make_config(**overrides):
         "dlg_msg_size_height": 500,
         "instance_id_yes": "yes-id",
         "instance_id_no": "no-id",
+        "log_format": "full",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -115,6 +116,91 @@ class GuiDialogIfElseTests(unittest.TestCase):
         )
         self.assertIsNone(module.branch_target("cancel", "yes-id", "no-id"))
         self.assertIsNone(module.branch_target("unknown", "yes-id", "no-id"))
+
+    def test_compact_logging_uses_one_pysm_icon_line(self):
+        module = load_script_module()
+        module.icon_ok = "<PYSM_OK>"
+        module.icon_error = "<PYSM_ERROR>"
+
+        for result, expected_icon in (
+            ("yes", "<PYSM_OK>"),
+            ("no", "<PYSM_ERROR>"),
+        ):
+            with self.subTest(result=result):
+                with self.assertLogs(module.logger, level="INFO") as captured:
+                    module.log_compact_condition(result)
+
+                self.assertEqual(len(captured.output), 1)
+                output = captured.output[0]
+                self.assertIn(f"{expected_icon} Выбор пользователя", output)
+                self.assertIn(f"[{result}]", output.replace("<i>", "").replace("</i>", ""))
+                self.assertNotIn("равно", output)
+                self.assertNotIn("instance_id", output)
+                self.assertNotIn("YES", output)
+                self.assertNotIn("NO", output)
+
+    def test_main_compact_mode_replaces_detailed_branch_logs(self):
+        module = load_script_module()
+        config = make_config(
+            html_output="console_dialog",
+            log_format="compact",
+        )
+        compact_results = []
+        detailed_choices = []
+        detailed_branches = []
+
+        class FakeContext:
+            @staticmethod
+            def set_next_script(_target_id):
+                return None
+
+        module.get_config = lambda: config
+        module.IS_MANAGED_RUN = True
+        module.pysm_context = FakeContext()
+        module.theme_api = SimpleNamespace(
+            get_parsed_style=lambda *args, **kwargs: {"color": "#ffffff"},
+        )
+        module.show_html_message_dialog = lambda **kwargs: "yes"
+        module.save_dialog_choice = lambda *_args: None
+        module.log_html_to_console = lambda *args, **kwargs: None
+        module.log_compact_condition = compact_results.append
+        module.log_dialog_choice = lambda *args: detailed_choices.append(args)
+        module.log_selected_branch = lambda *args: detailed_branches.append(args)
+
+        self.assertEqual(module.main(), 0)
+        self.assertEqual(compact_results, ["yes"])
+        self.assertEqual(detailed_choices, [])
+        self.assertEqual(detailed_branches, [])
+
+    def test_main_full_mode_keeps_detailed_branch_logs(self):
+        module = load_script_module()
+        config = make_config(html_output="console_dialog", log_format="full")
+        compact_results = []
+        detailed_choices = []
+        detailed_branches = []
+
+        class FakeContext:
+            @staticmethod
+            def set_next_script(_target_id):
+                return None
+
+        module.get_config = lambda: config
+        module.IS_MANAGED_RUN = True
+        module.pysm_context = FakeContext()
+        module.theme_api = SimpleNamespace(
+            get_parsed_style=lambda *args, **kwargs: {"color": "#ffffff"},
+        )
+        module.show_html_message_dialog = lambda **kwargs: "yes"
+        module.save_dialog_choice = lambda *_args: None
+        module.log_html_to_console = lambda *args, **kwargs: None
+        module.log_compact_condition = compact_results.append
+        module.log_dialog_choice = lambda *args: detailed_choices.append(args)
+        module.log_selected_branch = lambda *args: detailed_branches.append(args)
+
+        self.assertEqual(module.main(), 0)
+        self.assertEqual(compact_results, [])
+        self.assertEqual(detailed_choices, [(config, "yes")])
+        self.assertEqual(detailed_branches, [("YES", "yes-id")])
 
 
 if __name__ == "__main__":

@@ -34,11 +34,11 @@
 @accentColorPressed = #316dca;
 @accentColorSelection = #214283;
 @accentColorPrimaryBtn = #316dca;
-@accentColorDangerBtn = #d15766;
+@accentColorDangerBtn = #BB434F;
 @accentColorDangerBtnHover = #ad3545;
 
-@bgColorHoverItem = #f0ad4e;
-@textColorHoverItem = #000000;
+@bgColorHoverItem = #32465B;
+@textColorHoverItem = #DCE8F4;
 
 /* --- [1] ГЛОБАЛЬНЫЕ И ОСНОВНЫЕ СТИЛИ --- */
 QWidget {

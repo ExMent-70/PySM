@@ -15,24 +15,24 @@ delegate_secondary_text = "color: #555555;"
 # Добавлено: Красная граница для дроп-зоны
 delegate_drop_target_border = "color: #c82333;"
 
-markup_number = "background-color: #27ae60; border-color: #bbdefb; color: #ffffff;"
+markup_number = "background-color: #1E8449; border-color: #bbdefb; color: #ffffff;"
 # Добавлено: Стиль для Фамилии (Синий)
 markup_surname = "background-color: #e3f2fd; border-color: #bbdefb; color: #0d47a1;"
 # Добавлено: Стиль для Имени (Зеленый/Серый)
 markup_name = "background-color: #f0f0f0; border-color: #cccccc; color: #333333;"
 # Добавлено: Стиль для неразобранного (Оранжевый)
-markup_fio = "background-color: #fff3e0; border-color: #ffe0b2; color: #e65100;"
+markup_fio = "background-color: #fff3e0; border-color: #ffe0b2; color: #C14400;"
 
 runner_info = "color: #777777; font-style: italic;"
 script_arg_value = "color: #000000; font-weight: bold;"
 script_description = "color: #1c1c1c; background-color: #e5f1fb; padding: 10px;"
 script_error_block = "color: white; background-color: #c82333; font-weight: bold;"
-script_header_block = "color: white; background-color: #218838; font-weight: bold;"
+script_header_block = "color: #163A57; background-color: #E5F1FB; font-weight: bold;"
 script_info = "color: #333333; font-family: 'Consolas', monospace;"
 script_stderr = "color: #c82333;"
 script_stdout = "color: #1c1c1c;"
 script_success_block = "color: white; background-color: #218838; font-weight: bold;"
-set_header = "color: white; background-color: #0078d7; font-weight: bold; font-size: 11pt;"
+set_header = "color: white; background-color: #0073CE; font-weight: bold; font-size: 11pt;"
 set_info = "color: #1c1c1c;"
 status_error = "background-color: #f8d7da; color: #721c24;"
 status_pending = "background-color: transparent; color: #555555;"

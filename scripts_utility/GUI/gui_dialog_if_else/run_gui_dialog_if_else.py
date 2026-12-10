@@ -28,6 +28,7 @@ try:
     from pysm_lib.context_variable_ops import format_error, format_success
     from pysm_lib.input_processor import InputProcessor
     from pysm_lib.pysm_context import ConfigResolver
+    from pysm_lib.pysm_icons import icons
 
     IS_MANAGED_RUN = pysm_context.is_managed
 except ImportError as import_error:
@@ -35,6 +36,7 @@ except ImportError as import_error:
     theme_api = None
     ConfigResolver = None
     InputProcessor = None
+    icons = None
 
     def format_success(var_name: str, value: Any) -> str:
         return f"✅ <b>{var_name}</b> = <i>{value}</i>"
@@ -64,6 +66,13 @@ OUTPUT_DIALOG = "dialog"
 OUTPUT_CONSOLE_DIALOG = "console_dialog"
 CONSOLE_OUTPUT_MODES = {OUTPUT_CONSOLE_DIALOG}
 DIALOG_TYPES = ("yes_no", "yes_no_cancel")
+LOG_FORMAT_FULL = "full"
+LOG_FORMAT_COMPACT = "compact"
+LOG_FORMATS = (LOG_FORMAT_FULL, LOG_FORMAT_COMPACT)
+
+icon_ok = icons.OK(size=18) if icons else ""
+icon_error = icons.ERROR(size=18) if icons else ""
+icon_warning = icons.WARNING(size=18) if icons else ""
 
 
 def get_config() -> Namespace:
@@ -179,6 +188,16 @@ def get_config() -> Namespace:
         required=True,
         help="ID экземпляра скрипта для перехода после выбора No.",
     )
+    parser.add_argument(
+        "--log-format",
+        type=str,
+        choices=LOG_FORMATS,
+        default=LOG_FORMAT_FULL,
+        help=(
+            "Формат отчёта об условии: full — подробный, "
+            "compact — одна строка с иконкой результата."
+        ),
+    )
 
     if IS_MANAGED_RUN:
         resolver = ConfigResolver(parser, force_path_args=["html_file"])
@@ -251,6 +270,21 @@ def log_selected_branch(branch_name: str, target_id: str) -> None:
     logger.info("Следующий instance_id: <i>%s</i>", html.escape(target_id))
 
 
+def log_compact_condition(result: str) -> None:
+    """Report the selected dialog value in one line with a PySM status icon."""
+    safe_result = html.escape(result)
+    if result == "yes":
+        logger.info("%s Выбор пользователя [<i>%s</i>]", icon_ok, safe_result)
+    elif result == "no":
+        logger.info("%s Выбор пользователя [<i>%s</i>]", icon_error, safe_result)
+    else:
+        logger.warning(
+            "%s Выбор пользователя [<i>%s</i>] — переход не назначен",
+            icon_warning,
+            safe_result,
+        )
+
+
 def main() -> int:
     """Show the dialog, save its result, and configure the next script."""
     config = get_config()
@@ -301,7 +335,10 @@ def main() -> int:
         )
         save_dialog_choice(config, result)
 
-        if config.html_output in CONSOLE_OUTPUT_MODES:
+        if (
+            config.html_output in CONSOLE_OUTPUT_MODES
+            and config.log_format == LOG_FORMAT_FULL
+        ):
             log_dialog_choice(config, result)
 
         selected_branch = branch_target(
@@ -310,13 +347,21 @@ def main() -> int:
             instance_id_no,
         )
         if selected_branch is None:
+            if (
+                config.html_output in CONSOLE_OUTPUT_MODES
+                and config.log_format == LOG_FORMAT_COMPACT
+            ):
+                log_compact_condition(result)
             return 1
 
         branch_name, target_id = selected_branch
         pysm_context.set_next_script(target_id)
 
         if config.html_output in CONSOLE_OUTPUT_MODES:
-            log_selected_branch(branch_name, target_id)
+            if config.log_format == LOG_FORMAT_COMPACT:
+                log_compact_condition(result)
+            else:
+                log_selected_branch(branch_name, target_id)
 
         return 0
     except Exception as error:

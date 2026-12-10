@@ -78,6 +78,9 @@ FILE_SEARCH_CONDITIONS = {
 }
 
 MAX_MATCH_SAMPLES = 10
+LOG_FORMAT_FULL = "full"
+LOG_FORMAT_COMPACT = "compact"
+LOG_FORMATS = [LOG_FORMAT_FULL, LOG_FORMAT_COMPACT]
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,16 @@ def get_config() -> Namespace:
         help=(
             "ID экземпляра скрипта при ложном результате. Если не задан, "
             "выполнение продолжается по штатному порядку."
+        ),
+    )
+    parser.add_argument(
+        "--log-format",
+        type=str,
+        default=LOG_FORMAT_FULL,
+        choices=LOG_FORMATS,
+        help=(
+            "Формат отчёта об условии: full — подробный, "
+            "compact — одна строка с иконкой результата под заголовком."
         ),
     )
 
@@ -381,6 +394,31 @@ def log_condition_report(
         )
 
 
+def log_compact_condition(
+    checked_path: Path,
+    condition: str,
+    patterns: Sequence[str],
+    result: PathConditionResult,
+) -> None:
+    """Выводит файловое условие одной HTML-безопасной строкой."""
+    logger.info("<b>ПРОВЕРКА ФАЙЛОВОГО УСЛОВИЯ...</b>")
+
+    if result.warning:
+        logger.warning("%s %s", icon_warning, escape(result.warning))
+
+    subject, separator, predicate = condition.partition(" ")
+    result_icon = icon_ok if result.is_true else icon_error
+    condition_text = (
+        f"{escape(subject)} «{escape(str(checked_path))}»"
+        f"{separator}{escape(predicate)}"
+    )
+
+    if condition in FILE_SEARCH_CONDITIONS:
+        condition_text += f" [{escape(', '.join(patterns))}]"
+
+    logger.info("%s Условие: %s", result_icon, condition_text)
+
+
 def select_target_id(
     is_true: bool,
     then_instance_id: str,
@@ -432,29 +470,38 @@ def main() -> None:
         else_instance_id=else_instance_id,
     )
 
-    log_condition_report(
-        checked_path=checked_path,
-        condition=config.condition,
-        patterns=patterns,
-        recursive=bool(config.recursive),
-        result=result,
-        target_id=target_id,
-    )
+    if config.log_format == LOG_FORMAT_COMPACT:
+        log_compact_condition(
+            checked_path=checked_path,
+            condition=config.condition,
+            patterns=patterns,
+            result=result,
+        )
+    else:
+        log_condition_report(
+            checked_path=checked_path,
+            condition=config.condition,
+            patterns=patterns,
+            recursive=bool(config.recursive),
+            result=result,
+            target_id=target_id,
+        )
 
     if target_id:
         try:
             pysm_context.set_next_script(target_id)
-            logger.info(
-                "\n%s Порядок выполнения скриптов изменён",
-                icon_play,
-            )
+            if config.log_format == LOG_FORMAT_FULL:
+                logger.info(
+                    "\n%s Порядок выполнения скриптов изменён",
+                    icon_play,
+                )
         except Exception as exc:
             logger.error(
                 "КРИТИЧЕСКАЯ ОШИБКА при отправке команды перехода: %s",
                 exc,
             )
             sys.exit(1)
-    elif not result.is_true:
+    elif not result.is_true and config.log_format == LOG_FORMAT_FULL:
         logger.info(
             "%s Ветка 'Else' не определена. "
             "Выполнение будет продолжено по умолчанию.",

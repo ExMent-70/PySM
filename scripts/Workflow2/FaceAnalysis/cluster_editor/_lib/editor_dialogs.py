@@ -10,7 +10,10 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox, QFormLayout,
     QToolBox, QLineEdit, QWidget, QScrollArea, QMessageBox
 )
-from PySide6.QtGui import QFontMetrics, QIcon, QImage, QPixmap, QPainter, QTransform, QWheelEvent, QMouseEvent
+from PySide6.QtGui import (
+    QFontMetrics, QIcon, QImage, QKeySequence, QMouseEvent, QPainter, QPalette, QPixmap, QShortcut,
+    QTransform, QWheelEvent,
+)
 from PySide6.QtCore import (
     QObject,
     QRunnable,
@@ -656,8 +659,9 @@ class ClusterSelectionDialog(QDialog):
     ICON_SIZE_MIN = 32
     ICON_SIZE_MAX = 280
     ICON_SIZE_DEFAULT = 180
+    HEADER_THUMBNAIL_SIZE = 44
 
-    def __init__(self, window, parent=None, *, candidate=None, candidate_occupied=False):
+    def __init__(self, window, parent=None, *, source_face=None, candidate=None, candidate_occupied=False):
         super().__init__(parent or window)
         self.setWindowTitle("Выбор кластера")
         self.resize(720, 600)
@@ -671,17 +675,11 @@ class ClusterSelectionDialog(QDialog):
         header = information_block(self, 'clusterSelectionHeader', 'collection_info')
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(12, 8, 12, 8)
-        identity_layout = QVBoxLayout()
-        identity_layout.setSpacing(2)
-        title = QLabel("Выберите ученика", header)
-        emphasize(title, 2)
-        identity_layout.addWidget(title)
-        hint = QLabel("Выберите кластер, которому принадлежит лицо.", header)
+        hint = QLabel("Выберите кластер для этого лица.", header)
+        emphasize(hint, 2)
         hint.setWordWrap(True)
-        identity_layout.addWidget(hint)
-        header_layout.addLayout(identity_layout, 1)
-        header_layout.addWidget(QLabel("Размер:", header))
-        self.size_slider = QSlider(Qt.Orientation.Horizontal, header)
+        header_layout.addWidget(hint, 1)
+        self.size_slider = QSlider(Qt.Orientation.Horizontal, self)
         self.size_slider.setStyleSheet('QSlider { background: transparent; }')
         self.size_slider.setRange(self.ICON_SIZE_MIN, self.ICON_SIZE_MAX)
         self.size_slider.setSingleStep(10)
@@ -697,9 +695,9 @@ class ClusterSelectionDialog(QDialog):
             except Exception as exc:
                 logger.warning("Не удалось восстановить размер миниатюр: %s", exc)
         self.size_slider.setValue(size)
-        header_layout.addWidget(self.size_slider)
-        self.size_label = QLabel(str(size), header)
-        header_layout.addWidget(self.size_label)
+        self.size_label = QLabel(str(size), self)
+        self.size_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.size_label.setMinimumWidth(self.size_label.fontMetrics().horizontalAdvance(str(self.ICON_SIZE_MAX)))
         layout.addWidget(header)
         self.search = QLineEdit(self)
         self.search.setPlaceholderText("Поиск по имени или ID ученика…")
@@ -719,7 +717,10 @@ class ClusterSelectionDialog(QDialog):
         self.list_widget.setGridSize(self.cluster_delegate.sizeHint(None, None))
         self.size_slider.valueChanged.connect(self._set_icon_size)
         layout.addWidget(self.list_widget)
-        window.image_loader.imageReady.connect(self._cover_ready)
+        window.image_loader.imageReady.connect(self._thumbnail_ready)
+        source_frame = None
+        if source_face is not None:
+            source_frame = self._add_source_face(header, header_layout, *source_face)
         clusters = window.data_manager.get_clusters()
         for row in range(window.cluster_list_widget.count()):
             source = window.cluster_list_widget.item(row)
@@ -779,45 +780,141 @@ class ClusterSelectionDialog(QDialog):
         footer = QHBoxLayout()
         self.create_cluster_button = QPushButton("Создать кластер", self)
         self.create_cluster_button.setAutoDefault(False)
-        self.create_cluster_button.setToolTip("Создать новый кластер для этого лица")
+        self.create_cluster_button.setToolTip("Создать новый кластер для этого лица (0)")
         style_danger_button(self.create_cluster_button)
+        if source_frame is not None:
+            self.create_cluster_button.ensurePolished()
+            palette = self.create_cluster_button.palette()
+            background = palette.color(QPalette.ColorRole.Button).name()
+            foreground = palette.color(QPalette.ColorRole.ButtonText).name()
+            source_frame.setStyleSheet(
+                f'QFrame#clusterSelectionSourceFace {{ background-color: {background}; '
+                f'border: 1px solid {background}; border-radius: 5px; }}'
+                f'QFrame#clusterSelectionSourceFace QLabel {{ color: {foreground}; background: transparent; }}'
+            )
         self.create_cluster_button.clicked.connect(lambda: self.done(CREATE_CLUSTER_RESULT))
         footer.addWidget(self.create_cluster_button)
         footer.addStretch()
+        size_caption = QLabel("Размер миниатюр:", self)
+        size_caption.setBuddy(self.size_slider)
+        footer.addWidget(size_caption)
+        footer.addWidget(self.size_slider)
+        footer.addWidget(self.size_label)
         footer.addWidget(buttons)
         layout.addLayout(footer)
+        self._create_shortcut = QShortcut(QKeySequence(Qt.Key.Key_0), self)
+        self._candidate_shortcut = QShortcut(QKeySequence(Qt.Key.Key_1), self)
+        for shortcut, command in (
+            (self._create_shortcut, self.create_cluster_button.click),
+            (self._candidate_shortcut, self._accept_candidate),
+        ):
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(command)
+        self.search.installEventFilter(self)
+        self._update_cluster_shortcuts(self.search.hasFocus())
+
+    def _make_header_thumbnail(self, parent):
+        thumbnail = QLabel(parent)
+        thumbnail.setFixedSize(self.HEADER_THUMBNAIL_SIZE, self.HEADER_THUMBNAIL_SIZE)
+        thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        return thumbnail
+
+    def _add_source_face(self, header, layout, filename, bbox) -> QFrame:
+        """Показывает лицо, для которого открыт диалог, из текущей съёмки."""
+        frame = QFrame(header)
+        frame.setObjectName('clusterSelectionSourceFace')
+        content = QHBoxLayout(frame)
+        content.setContentsMargins(10, 6, 10, 6)
+        content.setSpacing(8)
+        self._source_thumbnail = self._make_header_thumbnail(frame)
+        self._source_thumbnail.setText("…")
+        content.addWidget(self._source_thumbnail)
+        content.addWidget(QLabel("Неопознанное лицо", frame))
+        frame.setToolTip(filename)
+        layout.addWidget(frame, alignment=Qt.AlignmentFlag.AlignRight)
+
+        size = self.HEADER_THUMBNAIL_SIZE * 3
+        request = face_thumbnail_request(
+            self.window.image_cache, self.window.working_images_dir / filename, bbox, (size, size),
+            padding=0.4, variant="cluster_editor.cluster_selection_source_face.v1",
+        )
+        if request is None:
+            self._source_thumbnail.setText("—")
+            return frame
+        channel = ("cluster-selection-source", id(self))
+        self._channels.add(channel)
+        self.window.image_loader.request(request, channel=channel, persist=True, disk_format="PNG")
+        return frame
 
     def _add_candidate_button(self, header, layout, item, distance, occupied, *, manual):
         """Показывает подсказку отдельно от текущего выбора в списке."""
         self._candidate_item = item
         name = item.toolTip()
         label = "Ручной кластер" if manual else "Ближайший эталон"
-        heading = f"{label} · {distance:.4f}"
         button = QPushButton(header)
         button.setAutoDefault(False)
-        button.setIconSize(QSize(44, 44))
-        short_name = button.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 200)
+        button.setAccessibleName(f"{label}: {name}, расстояние {distance:.4f}")
+        content = QHBoxLayout(button)
+        content.setContentsMargins(10, 6, 10, 6)
+        content.setSpacing(8)
+        self._candidate_thumbnail = self._make_header_thumbnail(button)
+        content.addWidget(self._candidate_thumbnail)
+
+        text_layout = QVBoxLayout()
+        text_layout.setSpacing(2)
+        heading = QHBoxLayout()
+        heading.setSpacing(4)
+        heading.addWidget(QLabel(f"{label} ·", button))
+        distance_label = QLabel(f"{distance:.4f}", button)
+        emphasize(distance_label)
+        heading.addWidget(distance_label)
+        heading.addStretch()
+        text_layout.addLayout(heading)
+
+        name_label = QLabel(button)
+        name_label.setTextFormat(Qt.TextFormat.PlainText)
+        emphasize(name_label)
+        name_label.setText(name_label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 200))
+        text_layout.addWidget(name_label)
         tooltip = f"{name}\nРасстояние: {distance:.4f}"
         if occupied:
-            button.setText(f"{heading}\n{short_name}\nУже назначен на этом фото")
+            text_layout.addWidget(QLabel("Уже назначен на этом фото", button))
             button.setEnabled(False)
         else:
-            button.setText(f"{heading}\n{short_name}")
-            tooltip += "\nДвойной щелчок — назначить"
+            tooltip += "\nДвойной щелчок или 1 — назначить"
+        content.addLayout(text_layout)
+        for child in button.findChildren(QLabel):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        button.setMinimumSize(content.sizeHint())
         button.setToolTip(tooltip)
         self.candidate_button = button
         button.clicked.connect(self._select_candidate)
         button.installEventFilter(self)
-        layout.insertWidget(1, button)  # Между заголовком и управлением размером.
+        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignRight)
 
     def eventFilter(self, source, event: QEvent) -> bool:
-        if (source is self.candidate_button and source.isEnabled()
-                and event.type() == QEvent.Type.MouseButtonDblClick
+        """Разделяет ввод цифр в поиске и подтверждение подсказки мышью."""
+        if source is self.search and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self._update_cluster_shortcuts(event.type() == QEvent.Type.FocusIn)
+        elif (source is self.candidate_button and event.type() == QEvent.Type.MouseButtonDblClick
                 and event.button() == Qt.MouseButton.LeftButton):
-            self._select_candidate()
-            self.accept()
-            return True
+            return self._accept_candidate()
         return super().eventFilter(source, event)
+
+    def _update_cluster_shortcuts(self, searching: bool) -> None:
+        """Оставляет цифры для ввода, пока фокус на строке поиска."""
+        self._create_shortcut.setEnabled(not searching and self.create_cluster_button.isEnabled())
+        self._candidate_shortcut.setEnabled(
+            not searching and self.candidate_button is not None and self.candidate_button.isEnabled()
+        )
+
+    def _accept_candidate(self) -> bool:
+        """Подтверждает доступную подсказку одинаково для мыши и клавиатуры."""
+        if self.candidate_button is None or not self.candidate_button.isEnabled():
+            return False
+        self._select_candidate()
+        self.accept()
+        return True
 
     def _select_candidate(self):
         """Переходит к карточке, не подтверждая назначение."""
@@ -847,10 +944,16 @@ class ClusterSelectionDialog(QDialog):
             self.list_widget.setCurrentItem(None)
 
     @Slot(object)
-    def _cover_ready(self, result):
+    def _thumbnail_ready(self, result: AsyncImageResult):
         if result.channel not in self._channels:
             return
         self._channels.discard(result.channel)
+        if result.channel[0] == "cluster-selection-source":
+            if result.image.isNull():
+                self._source_thumbnail.setText("—")
+            else:
+                self._set_header_thumbnail(self._source_thumbnail, QPixmap.fromImage(result.image))
+            return
         for row in range(self.list_widget.count()):
             item = self.list_widget.item(row)
             data = item.data(Qt.ItemDataRole.UserRole)
@@ -858,8 +961,13 @@ class ClusterSelectionDialog(QDialog):
                 data['pixmap'] = QPixmap.fromImage(result.image)
                 item.setData(Qt.ItemDataRole.UserRole, data)
                 if item is self._candidate_item:
-                    self.candidate_button.setIcon(QIcon(data['pixmap']))
+                    mode = QIcon.Mode.Normal if self.candidate_button.isEnabled() else QIcon.Mode.Disabled
+                    self._set_header_thumbnail(self._candidate_thumbnail, data['pixmap'], mode)
                 break
+
+    def _set_header_thumbnail(self, label: QLabel, pixmap: QPixmap, mode=QIcon.Mode.Normal) -> None:
+        """Масштабирует готовую миниатюру с учётом плотности экрана."""
+        label.setPixmap(QIcon(pixmap).pixmap(label.size(), self.devicePixelRatioF(), mode))
 
     def selected_cluster(self):
         item = self.list_widget.currentItem()
@@ -875,7 +983,7 @@ class ClusterSelectionDialog(QDialog):
             self.window.image_loader.cancel(channel)
         self._channels.clear()
         try:
-            self.window.image_loader.imageReady.disconnect(self._cover_ready)
+            self.window.image_loader.imageReady.disconnect(self._thumbnail_ready)
         except (RuntimeError, TypeError):
             pass
         super().done(result)
