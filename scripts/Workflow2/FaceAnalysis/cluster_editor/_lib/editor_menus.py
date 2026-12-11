@@ -43,7 +43,7 @@ class EditorMenuManager(QObject):
         if window.mode != "matches" or self._face_assignment_actions:
             return
         for text, key, create in (
-            ("Назначить лицу кластер…", Qt.Key.Key_1, False),
+            ("Идентифицировать лицо…", Qt.Key.Key_1, False),
             ("Создать кластер для этого лица…", Qt.Key.Key_0, True),
         ):
             action = QAction(text, window)
@@ -380,7 +380,7 @@ class EditorMenuManager(QObject):
             menu.installEventFilter(self)
         elif w.mode == "matches" and record.image_type == "group" and target_id is not None and not face.is_trash:
             menu.addSeparator()
-            menu.addAction("Снять назначение").triggered.connect(
+            menu.addAction("Отменить идентификацию лица").triggered.connect(
                 lambda: self.unassign_face_from_cluster(filename, face_index, face)
             )
 

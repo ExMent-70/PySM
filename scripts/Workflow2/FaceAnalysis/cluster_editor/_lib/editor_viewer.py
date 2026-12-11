@@ -329,11 +329,11 @@ class ImageViewer(QDialog):
             return False
         menu = QMenu(self)
         if face.extra_data.get('matched_portrait_cluster_label') is None:
-            menu.addAction("Назначить лицу кластер…").triggered.connect(
+            menu.addAction("Идентифицировать лицо…").triggered.connect(
                 lambda: window.menu_manager.assign_face_to_cluster(filename, index, face, parent=self)
             )
         else:
-            menu.addAction("Снять назначение").triggered.connect(
+            menu.addAction("Отменить идентификацию лица").triggered.connect(
                 lambda: window.menu_manager.unassign_face_from_cluster(filename, index, face, parent=self)
             )
         menu.exec(event.globalPos())

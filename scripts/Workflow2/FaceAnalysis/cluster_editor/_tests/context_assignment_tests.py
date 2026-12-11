@@ -217,7 +217,7 @@ class ContextAssignmentTests(unittest.TestCase):
             menu.assert_not_called()
             viewer.allow_face_assignment = True
             self.assertTrue(ImageViewer._show_face_context_menu(viewer, Mock()))
-            menu.return_value.addAction.assert_called_once_with('Назначить лицу кластер…')
+            menu.return_value.addAction.assert_called_once_with('Идентифицировать лицо…')
 
     def test_viewer_unassign_menu_passes_the_face_under_the_pointer(self):
         faces = [Face([10, 10, 30, 30]), Face([40, 40, 80, 80])]
@@ -231,7 +231,7 @@ class ContextAssignmentTests(unittest.TestCase):
         )
         with patch('_lib.editor_viewer.QMenu') as menu:
             self.assertTrue(ImageViewer._show_face_context_menu(viewer, Mock()))
-            menu.return_value.addAction.assert_called_once_with('Снять назначение')
+            menu.return_value.addAction.assert_called_once_with('Отменить идентификацию лица')
             callback, = menu.return_value.addAction.return_value.triggered.connect.call_args.args
             callback()
         window.menu_manager.unassign_face_from_cluster.assert_called_once_with('a.jpg', 1, faces[1], parent=viewer)
@@ -259,7 +259,7 @@ class ContextAssignmentTests(unittest.TestCase):
         with patch('_lib.editor_menus.QMenu') as menu:
             menu.return_value.addAction.side_effect = [open_action, unassign_action]
             manager.show_face_details_context_menu(Mock())
-            menu.return_value.addAction.assert_any_call('Снять назначение')
+            menu.return_value.addAction.assert_any_call('Отменить идентификацию лица')
             callback, = unassign_action.triggered.connect.call_args.args
             callback()
         manager.unassign_face_from_cluster.assert_called_once_with('a.jpg', 1, faces[1])
