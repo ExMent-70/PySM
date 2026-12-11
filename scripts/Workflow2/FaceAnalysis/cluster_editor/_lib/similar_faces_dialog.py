@@ -1,12 +1,12 @@
 """Пакетная визуальная проверка похожих лиц перед назначением."""
 
 from PySide6.QtCore import QEvent, QRect, QSize, Qt, Slot
-from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QListWidget,
+    QCheckBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QPushButton, QStyle, QStyleOptionButton, QVBoxLayout,
 )
-from pysm_lib.pysm_theme_api import set_widget_class
+from pysm_lib.pysm_theme_api import set_widget_class, theme_api
 
 from .editor_delegates import FACE_PIXMAP_ROLE, ITEM_PADDING, FaceItemDelegate
 from .image_requests import face_thumbnail_request
@@ -73,14 +73,21 @@ class BatchFaceDelegate(FaceItemDelegate):
 class SimilarFacesDialog(QDialog):
     """Показывает кандидатов с независимым выбором одного лица на фото."""
 
+    SOURCE_THUMBNAIL_SIZE = 56
+
     def __init__(self, entries, target_name, parent, *, image_cache, image_loader,
-                 preview_callback=None, info_note=""):
+                 preview_callback=None, info_note="", source_preview=None, student_id=""):
         super().__init__(parent)
         self.entries = entries
         self.image_cache = image_cache
         self.image_loader = image_loader
         self.preview_callback = preview_callback
         self.channels = set()
+        self._source_channel = None
+        source_rows = [i for i, (hit, *_) in enumerate(entries) if hit.is_source]
+        self._source_row = source_rows[0] if len(source_rows) == 1 else None
+        self._has_sources = bool(source_rows)
+        self.source_thumbnail = None
         self._updating = False
         self._initial_selection_pending = True
         self.setWindowTitle("Проверка похожих лиц")
@@ -88,24 +95,12 @@ class SimilarFacesDialog(QDialog):
         bind_dialog_state(self, 'similar_faces')
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
-        photo_count = len({entry[0].address.filename for entry in entries})
-        header = _information_block(self, 'similarFacesHeader', 'collection_info')
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(12, 8, 12, 8)
-        identity = QVBoxLayout()
-        identity.setSpacing(2)
-        identity.addWidget(QLabel("Ученик", header))
-        self.student_label = QLabel(target_name, header)
-        self.student_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.student_label.setWordWrap(True)
-        _emphasize(self.student_label, 3)
-        identity.addWidget(self.student_label)
-        header_layout.addLayout(identity, 1)
-        self.found_label = QLabel(f"Найдено: {photo_count} фото · {_face_count_text(len(entries))}", header)
-        self.found_label.setWordWrap(False)
-        _emphasize(self.found_label, 1)
-        header_layout.addWidget(self.found_label)
-        layout.addWidget(header)
+        source_path = None
+        if self._source_row is not None:
+            source_path = entries[self._source_row][2]
+        elif source_preview is not None:
+            source_path = source_preview[1]
+        layout.addWidget(self._build_header(target_name, student_id, source_path))
 
         instruction = _information_block(self, 'similarFacesInstruction', 'status_skipped')
         instruction_layout = QVBoxLayout(instruction)
@@ -114,7 +109,8 @@ class SimilarFacesDialog(QDialog):
         title = QLabel("Проверьте выбранные лица", instruction)
         _emphasize(title, 1)
         instruction_layout.addWidget(title)
-        explanation = QLabel("На каждой фотографии можно выбрать только одно лицо.", instruction)
+        explanation = QLabel(f"Все выбранные лица будут идентифицированы как {target_name}", instruction)
+        explanation.setTextFormat(Qt.TextFormat.PlainText)
         explanation.setWordWrap(True)
         instruction_layout.addWidget(explanation)
         if info_note:
@@ -139,23 +135,12 @@ class SimilarFacesDialog(QDialog):
         self.list_widget.itemChanged.connect(self._item_changed)
         self.list_widget.itemDoubleClicked.connect(self._preview)
         layout.addWidget(self.list_widget, 1)
-        status_block = _information_block(self, 'similarFacesStatus', 'collection_info')
-        status_layout = QHBoxLayout(status_block)
-        status_layout.setContentsMargins(12, 6, 12, 6)
-        self.status = QLabel(status_block)
-        _emphasize(self.status)
-        status_layout.addWidget(self.status)
-        status_layout.addStretch(1)
-        self.status_hint = QLabel(status_block)
-        self.status_hint.setWordWrap(False)
-        self.status_hint.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        status_layout.addWidget(self.status_hint)
-        layout.addWidget(status_block)
         controls = QHBoxLayout()
         self.select_all_button = QPushButton("Выбрать все", self)
         self.select_all_button.setToolTip("Выбрать самого похожего доступного кандидата на каждой фотографии")
         self.select_all_button.clicked.connect(self.select_all)
         controls.addWidget(self.select_all_button)
+        self._style_student_card()
         clear_button = QPushButton("Снять выбор", self)
         clear_button.clicked.connect(self.clear_selection)
         controls.addWidget(clear_button)
@@ -175,22 +160,118 @@ class SimilarFacesDialog(QDialog):
         self._accept_shortcut.activated.connect(self.accept_button.click)
         self.image_loader.imageReady.connect(self._image_ready)
         self._populate()
+        if self._source_row is None and source_preview is not None:
+            self._load_source_thumbnail(*source_preview)
+
+    def _build_header(self, target_name, student_id, source_path):
+        """Собирает закреплённую карточку ученика и счётчики справа."""
+        photo_count = len({entry[0].address.filename for entry in self.entries})
+        header = _information_block(self, 'similarFacesHeader', 'collection_info')
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(12, 8, 12, 8)
+        self.student_card = QFrame(header)
+        self.student_card.setObjectName('similarFacesStudentCard')
+        card_layout = QHBoxLayout(self.student_card)
+        card_layout.setContentsMargins(8, 5, 10, 5)
+        card_layout.setSpacing(8)
+        if source_path is not None:
+            self.source_thumbnail = QLabel("…", self.student_card)
+            self.source_thumbnail.setFixedSize(self.SOURCE_THUMBNAIL_SIZE, self.SOURCE_THUMBNAIL_SIZE)
+            self.source_thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.source_thumbnail.setAccessibleName("Исходное лицо")
+            self.source_thumbnail.setToolTip(f"Исходное лицо: {source_path.name}")
+            card_layout.addWidget(self.source_thumbnail)
+        identity = QVBoxLayout()
+        identity.setSpacing(2)
+        self.student_label = QLabel(target_name.upper(), self.student_card)
+        self.student_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.student_label.setWordWrap(False)
+        _emphasize(self.student_label, 3)
+        identity.addWidget(self.student_label)
+        if student_id:
+            self.student_id_label = QLabel(student_id, self.student_card)
+            self.student_id_label.setTextFormat(Qt.TextFormat.PlainText)
+            identity.addWidget(self.student_id_label)
+        card_layout.addLayout(identity)
+        header_layout.addWidget(self.student_card)
+        header_layout.addStretch(1)
+        counter_label = "К проверке" if self._has_sources else "Найдено"
+        self.found_label = QLabel(f"{counter_label}: {photo_count} фото · {_face_count_text(len(self.entries))}", header)
+        self.status = QLabel(header)
+        counters = QVBoxLayout()
+        counters.setSpacing(2)
+        for label in (self.found_label, self.status):
+            label.setWordWrap(False)
+            label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            counters.addWidget(label)
+        _emphasize(self.found_label, 1)
+        _emphasize(self.status)
+        header_layout.addLayout(counters)
+        return header
+
+    def _style_student_card(self):
+        """Оформляет карточку как нейтральный элемент темы, без поведения кнопки."""
+        self.select_all_button.ensurePolished()
+        palette = self.select_all_button.palette()
+        background = palette.color(QPalette.ColorRole.Button)
+        foreground = theme_api.get_qcolor(
+            'collection_info', 'color', palette.color(QPalette.ColorRole.ButtonText).name()
+        )
+        if not foreground.isValid():
+            foreground = palette.color(QPalette.ColorRole.ButtonText)
+        border = QColor(
+            round(0.8 * background.red() + 0.2 * foreground.red()),
+            round(0.8 * background.green() + 0.2 * foreground.green()),
+            round(0.8 * background.blue() + 0.2 * foreground.blue()),
+        )
+        self.student_card.setStyleSheet(
+            f"QFrame#similarFacesStudentCard {{ background-color: {background.name()}; "
+            f"border: 1px solid {border.name()}; border-radius: 5px; }}"
+            f"QFrame#similarFacesStudentCard QLabel {{ color: {foreground.name()}; background: transparent; }}"
+        )
+
+    def _thumbnail_request(self, face, path, source_size):
+        """Использует один и тот же кроп для исходного лица и карточек."""
+        size = self.list_widget.iconSize().width()
+        return face_thumbnail_request(self.image_cache, path, face.bbox, (size, size),
+                                      padding=0.2, variant="cluster_editor.similar_batch.v1",
+                                      source_size=source_size)
+
+    def _load_source_thumbnail(self, face, path, source_size):
+        """Загружает исходное лицо, если его нет отдельной строкой в списке."""
+        request = self._thumbnail_request(face, path, source_size)
+        if request is None:
+            self._set_source_thumbnail()
+            return
+        self._source_channel = ("similar-batch-source", id(self))
+        self.image_loader.request(request, channel=self._source_channel, persist=True, disk_format="PNG")
+
+    def _set_source_thumbnail(self, pixmap=None):
+        """Обновляет неподвижный образец, не затрагивая отмеченные карточки."""
+        label = self.source_thumbnail
+        if pixmap is None or pixmap.isNull():
+            label.setText("—")
+            label.setToolTip(label.toolTip() + "\nМиниатюра недоступна.")
+            return
+        label.setPixmap(QIcon(pixmap).pixmap(label.size(), self.devicePixelRatioF()))
 
     def _populate(self):
         self._updating = True
         for index, (hit, face, path, source_size) in enumerate(self.entries):
             display_name = path.name if len(path.name) <= 21 else "…" + path.name[-20:]
-            item = QListWidgetItem(f"{display_name}\nЛицо #{hit.address.position + 1} · {hit.distance:.3f}")
-            item.setToolTip(f"{path.name}\nКосинусное расстояние: {hit.distance:.3f}")
+            detail = "Исходное лицо" if hit.is_source else f"{hit.distance:.3f}"
+            tooltip = "Исходное лицо" if hit.is_source else f"Косинусное расстояние: {hit.distance:.3f}"
+            item = QListWidgetItem(f"{display_name}\nЛицо #{hit.address.position + 1} · {detail}")
+            item.setToolTip(f"{path.name}\n{tooltip}")
             item.setData(Qt.ItemDataRole.UserRole, index)
             item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
             self.list_widget.addItem(item)
-            request = face_thumbnail_request(self.image_cache, path, face.bbox, (150, 150),
-                                             padding=0.2, variant="cluster_editor.similar_batch.v1",
-                                             source_size=source_size)
+            request = self._thumbnail_request(face, path, source_size)
             if request is None:
-                self._mark_image_unavailable(item)
+                self._mark_image_unavailable(item, hit.is_source)
+                if index == self._source_row:
+                    self._set_source_thumbnail()
                 continue
             channel = ("similar-batch", id(self), index)
             self.channels.add(channel)
@@ -201,25 +282,40 @@ class SimilarFacesDialog(QDialog):
     @Slot(object)
     def _image_ready(self, result):
         channel = result.channel
+        if self._source_channel is not None and channel == self._source_channel:
+            self._source_channel = None
+            self._set_source_thumbnail(QPixmap.fromImage(result.image))
+            return
         if channel not in self.channels:
             return
         self.channels.discard(channel)
-        item = self.list_widget.item(channel[2])
+        index = channel[2]
+        item = self.list_widget.item(index)
         self._updating = True
         try:
             if result.image.isNull():
-                self._mark_image_unavailable(item)
+                self._mark_image_unavailable(item, self.entries[index][0].is_source)
+                if index == self._source_row:
+                    self._set_source_thumbnail()
             else:
-                item.setData(FACE_PIXMAP_ROLE, QPixmap.fromImage(result.image))
+                pixmap = QPixmap.fromImage(result.image)
+                item.setData(FACE_PIXMAP_ROLE, pixmap)
+                if index == self._source_row:
+                    self._set_source_thumbnail(pixmap)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
         finally:
             self._updating = False
         self._update_status()
 
     @staticmethod
-    def _mark_image_unavailable(item):
-        item.setText(item.text().splitlines()[0] + "\nНет миниатюры")
-        item.setToolTip(item.toolTip() + "\nНе удалось загрузить миниатюру; выбрать лицо нельзя.")
+    def _mark_image_unavailable(item, is_source):
+        if is_source:
+            # Это лицо уже было указано самим пользователем.
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
+            item.setToolTip(item.toolTip() + "\nМиниатюра недоступна.")
+        else:
+            item.setText(item.text().splitlines()[0] + "\nНет миниатюры")
+            item.setToolTip(item.toolTip() + "\nНе удалось загрузить миниатюру; выбрать лицо нельзя.")
 
     def _item_changed(self, item):
         if self._updating:
@@ -243,9 +339,8 @@ class SimilarFacesDialog(QDialog):
                 self.accept_button.setFocus(Qt.FocusReason.OtherFocusReason)
             return
         selected = len(self.selected_hits())
-        self.status.setText(f"Выбрано фотографий: {selected}")
-        self.status_hint.setText(f"Загружается миниатюр: {waiting}" if waiting else
-                                 "Двойной щелчок — открыть фото")
+        self.status.setText(f"Загружается миниатюр: {waiting}" if waiting else
+                            f"Выбрано фотографий: {selected}")
         self.select_all_button.setEnabled(waiting == 0)
         self.list_widget.setEnabled(waiting == 0)
         can_accept = waiting == 0 and selected > 0
@@ -282,6 +377,9 @@ class SimilarFacesDialog(QDialog):
             self.preview_callback(self.entries[item.data(Qt.ItemDataRole.UserRole)][0])
 
     def done(self, result):
+        if self._source_channel is not None:
+            self.image_loader.cancel(self._source_channel)
+            self._source_channel = None
         for channel in list(self.channels):
             self.image_loader.cancel(channel)
         self.channels.clear()

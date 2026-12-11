@@ -219,6 +219,51 @@ class ContextAssignmentTests(unittest.TestCase):
             self.assertTrue(ImageViewer._show_face_context_menu(viewer, Mock()))
             menu.return_value.addAction.assert_called_once_with('Назначить лицу кластер…')
 
+    def test_viewer_unassign_menu_passes_the_face_under_the_pointer(self):
+        faces = [Face([10, 10, 30, 30]), Face([40, 40, 80, 80])]
+        faces[1].extra_data['matched_portrait_cluster_label'] = 0
+        record = ImageRecord('a.jpg', faces, (100, 100), image_type='group')
+        manager = SimpleNamespace(records={'a.jpg': record})
+        window = SimpleNamespace(mode='matches', data_manager=manager, menu_manager=Mock())
+        viewer = SimpleNamespace(
+            allow_face_assignment=True, parent=lambda: window, data_manager=manager,
+            _face_index_at=lambda _point: 1, view=Mock(), filenames=['a.jpg'], current_index=0,
+        )
+        with patch('_lib.editor_viewer.QMenu') as menu:
+            self.assertTrue(ImageViewer._show_face_context_menu(viewer, Mock()))
+            menu.return_value.addAction.assert_called_once_with('Снять назначение')
+            callback, = menu.return_value.addAction.return_value.triggered.connect.call_args.args
+            callback()
+        window.menu_manager.unassign_face_from_cluster.assert_called_once_with('a.jpg', 1, faces[1], parent=viewer)
+
+    def test_face_panel_unassign_menu_uses_clicked_thumbnail(self):
+        window = QWidget()
+        self.addCleanup(window.close)
+        window.mode = 'matches'
+        window.image_list_widget = QListWidget(window)
+        photo = QListWidgetItem(window.image_list_widget)
+        photo.setData(Qt.ItemDataRole.UserRole, {'filename': 'a.jpg'})
+        window.image_list_widget.setCurrentItem(photo)
+        face_item = QListWidgetItem()
+        face_item.setData(Qt.ItemDataRole.UserRole, 1)
+        window.face_details_widget = Mock()
+        window.face_details_widget.itemAt.return_value = face_item
+        faces = [Face([10, 10, 30, 30]), Face([40, 40, 80, 80])]
+        faces[1].extra_data['matched_portrait_cluster_label'] = 0
+        window.data_manager = SimpleNamespace(records={
+            'a.jpg': ImageRecord('a.jpg', faces, (100, 100), image_type='group'),
+        })
+        manager = EditorMenuManager(window)
+        manager.unassign_face_from_cluster = Mock()
+        open_action, unassign_action = Mock(), Mock()
+        with patch('_lib.editor_menus.QMenu') as menu:
+            menu.return_value.addAction.side_effect = [open_action, unassign_action]
+            manager.show_face_details_context_menu(Mock())
+            menu.return_value.addAction.assert_any_call('Снять назначение')
+            callback, = unassign_action.triggered.connect.call_args.args
+            callback()
+        manager.unassign_face_from_cluster.assert_called_once_with('a.jpg', 1, faces[1])
+
     def test_dialog_includes_hidden_clusters_and_filters_by_name(self):
         window = QWidget()
         window.cluster_list_widget = QListWidget(window)
@@ -406,7 +451,7 @@ class ContextAssignmentTests(unittest.TestCase):
             window.image_loader.wait_for_done(5000)
             window.close()
 
-    def test_assignment_uses_exact_face_and_starts_search(self):
+    def test_assignment_searches_using_exact_face_without_assigning_it_first(self):
         first, selected = Face([0, 0, 5, 5]), Face([10, 0, 15, 5])
         record = ImageRecord('a.jpg', [first, selected], (100, 100), image_type='group', face_count=2)
         target = {'id': '2', 'student_id': 'A7K3-S001', 'name': 'Иванов'}
@@ -415,10 +460,7 @@ class ContextAssignmentTests(unittest.TestCase):
         selected.extra_data['nearest_portrait_candidate'] = candidate
         first.extra_data['nearest_portrait_candidate'] = {**candidate, 'cluster_label': 9}
         manager = SimpleNamespace(records={'a.jpg': record}, candidate_input_revision='current')
-        def assign(_filename, cid, student, index):
-            record.faces[index].student_id = student
-            record.faces[index].extra_data['matched_portrait_cluster_label'] = int(cid)
-        manager.assign_manual_match = assign
+        manager.assign_manual_match = Mock()
         controller = SimpleNamespace(busy=False, start=Mock())
         window = SimpleNamespace(mode='matches', data_manager=manager, similar_faces_controller=controller,
                                  _get_cluster_item_data_by_id=lambda cid: target,
@@ -435,14 +477,15 @@ class ContextAssignmentTests(unittest.TestCase):
         )
         self.assertTrue(result)
         self.assertIsNone(first.student_id)
-        self.assertEqual(selected.student_id, 'A7K3-S001')
-        controller.start.assert_called_once_with('2', {'a.jpg': 1}, dialog_parent=None)
+        self.assertIsNone(selected.student_id)
+        manager.assign_manual_match.assert_not_called()
+        window._refresh_left_panel.assert_not_called()
+        controller.start.assert_called_once_with('2', {'a.jpg': 1}, dialog_parent=None, confirm_seeds=True)
 
     def test_create_from_cluster_selection_uses_original_face_and_respects_cancel(self):
         window = QWidget()
         self.addCleanup(window.close)
         viewer = QWidget(window)
-        viewer._load_image = Mock()
         filename = 'a.jpg'
         first, face = Face([0, 0, 5, 5]), Face([10, 0, 15, 5])
         record = ImageRecord(filename, [first, face], (100, 100), image_type='group', face_count=2)
@@ -454,7 +497,7 @@ class ContextAssignmentTests(unittest.TestCase):
         window.mode, window.photo_session, window.data_manager = 'matches', 'STREET', manager
         window._refresh_left_panel = Mock()
         window.active_cluster_id = None
-        window.similar_faces_controller = SimpleNamespace(busy=False, start=Mock())
+        window.similar_faces_controller = SimpleNamespace(busy=False, start_new_cluster=Mock())
         menu = EditorMenuManager(window)
         cluster_dialog = Mock()
         cluster_dialog.exec.return_value = CREATE_CLUSTER_RESULT
@@ -466,16 +509,18 @@ class ContextAssignmentTests(unittest.TestCase):
             self.assertFalse(menu.assign_face_to_cluster(filename, 1, face, parent=viewer))
             student_dialog.selected_student_id.assert_not_called()
             manager.create_manual_person_cluster.assert_not_called()
-            window.similar_faces_controller.start.assert_not_called()
+            window.similar_faces_controller.start_new_cluster.assert_not_called()
 
             student_dialog.exec.return_value = QDialog.DialogCode.Accepted
             self.assertTrue(menu.assign_face_to_cluster(filename, 1, face, parent=viewer))
             chooser.assert_called_with((student,), parent=viewer, photo_session='STREET')
-            manager.create_manual_person_cluster.assert_called_once_with(filename, 1, student.student_id)
+            manager.create_manual_person_cluster.assert_not_called()
             manager.assign_manual_match.assert_not_called()
             cluster_dialog.selected_cluster.assert_not_called()
-            viewer._load_image.assert_called_once_with()
-            window.similar_faces_controller.start.assert_called_once_with('6', {filename: 1}, dialog_parent=viewer)
+            window._refresh_left_panel.assert_not_called()
+            window.similar_faces_controller.start_new_cluster.assert_called_once_with(
+                student, filename, 1, dialog_parent=viewer
+            )
 
     def test_assignment_dialog_prefers_the_live_candidate(self):
         window = QWidget()

@@ -564,7 +564,7 @@ class MainWindow(QMainWindow):
         # Проверяем, является ли лицо "Опознанным"
         is_recognized = False
         rec_id = face.extra_data.get('matched_portrait_cluster_label')
-        if rec_id is None:
+        if rec_id is None and not (self.mode == 'matches' and record.image_type == 'group'):
             rec_id = face.cluster_label
             
         if rec_id is not None and str(rec_id) not in ("-1", "trash", "None"):
@@ -592,7 +592,13 @@ class MainWindow(QMainWindow):
         Используем таймер, чтобы дать UI время завершить визуальную операцию Drag&Drop
         перед тем, как начинать тяжелую обработку и показывать диалоги.
         """
-        QTimer.singleShot(30, lambda: self._process_drop_logic(source_id, target_id, filenames))
+        manager = self.data_manager
+
+        def process_drop():
+            if self.data_manager is manager:
+                self._process_drop_logic(source_id, target_id, filenames)
+
+        QTimer.singleShot(30, self, process_drop)
 
     def _process_drop_logic(self, source_id, target_id, raw_filenames):
         """
@@ -638,29 +644,30 @@ class MainWindow(QMainWindow):
                     self._render_gallery(self.active_cluster_id)
                 return
             else:
-                # Assign to target (Назначение соответствия)
+                # Собираем образцы для поиска, не меняя данные и галерею.
+                if not target_name or not target_id.isdigit():
+                    return
+                manager = self.data_manager
+                selected_faces = {}
                 duplicate_files = []
                 for fname in filenames:
-                    record = self.data_manager.records.get(fname)
-                    if not record: continue
-                    if (record.image_type == 'portrait' and record.faces
-                            and record.faces[0].cluster_label not in (None, -1)):
+                    record = manager.records.get(fname)
+                    if not record or record.image_type != "group":
                         continue
                     if has_assigned_person(record, target_id, target_name):
                         duplicate_files.append(fname)
                         continue
                     
                     # Собираем кандидатов (индекс, лицо)
-                    candidates =[]
-                    for i, f in enumerate(record.faces):
-                        if f.extra_data.get('matched_portrait_cluster_label') is None:
-                            candidates.append((i, f))
-                    
-                    idx = -1
+                    candidates = [
+                        (index, face) for index, face in enumerate(record.faces)
+                        if not face.is_trash and face.extra_data.get('matched_portrait_cluster_label') is None
+                    ]
                     
                     if not candidates:
                         continue
 
+                    chosen_index = 0
                     # Если кандидатов несколько - спрашиваем пользователя
                     if len(candidates) > 1:
                         full_path = self._get_image_path(fname)
@@ -675,19 +682,16 @@ class MainWindow(QMainWindow):
                             image_loader=self.image_loader,
                         )
                         
-                        if dlg.exec() == QDialog.Accepted:
-                            local_idx = dlg.get_selected_index()
-                            if 0 <= local_idx < len(candidates):
-                                idx = candidates[local_idx][0]
-                        else:
-                            continue 
-                    else:
-                        # Если кандидат один - берем автоматически
-                        idx = candidates[0][0]
+                        try:
+                            if dlg.exec() != QDialog.Accepted:
+                                return
+                            chosen_index = dlg.get_selected_index()
+                            if not 0 <= chosen_index < len(candidates):
+                                return
+                        finally:
+                            dlg.deleteLater()
 
-                    if idx != -1:
-                        face_selection[fname] = idx
-                        valid_files.append(fname)
+                    selected_faces[fname] = candidates[chosen_index]
 
                 if duplicate_files:
                     names = "\n".join(duplicate_files[:8])
@@ -699,6 +703,23 @@ class MainWindow(QMainWindow):
                         f"{names}\n\nНазначить ему второе лицо на той же фотографии нельзя. "
                         "Прежние назначения сохранены; эти фотографии пропущены.",
                     )
+
+                current_target = self._get_cluster_item_data_by_id(target_id)
+                if (self.data_manager is not manager or not current_target
+                        or current_target.get("student_id") != target_name):
+                    return
+                # За время модальных диалогов выбранная запись могла измениться.
+                for fname, (idx, face) in selected_faces.items():
+                    record = manager.records.get(fname)
+                    if (not record or record.image_type != "group"
+                            or idx >= len(record.faces) or record.faces[idx] is not face
+                            or face.is_trash or face.extra_data.get("matched_portrait_cluster_label") is not None
+                            or has_assigned_person(record, target_id, target_name)):
+                        return
+                    face_selection[fname] = idx
+                if face_selection:
+                    self.similar_faces_controller.start(target_id, face_selection, confirm_seeds=True)
+                return
 
         # 2. Cleaning Mode
         elif self.mode == 'cleaning':
@@ -758,14 +779,6 @@ class MainWindow(QMainWindow):
                 # ИЗМЕНЕНО: Добавлен preserve_state
                 self._render_gallery(source_id, preserve_state=True) 
                 
-            if self.mode == 'matches' and self.active_cluster_id == target_id:
-                # ИЗМЕНЕНО: Добавлен preserve_state
-                self._render_gallery(target_id, preserve_state=True)
-
-            if self.mode == "matches":
-                self.similar_faces_controller.start(target_id, face_selection)
-
-
     def _save_changes(self, silent=False):
         # Специфичное подтверждение для Cleaning
         if self.mode == 'cleaning':

@@ -72,6 +72,7 @@ class Face:
     original_temp_label: Optional[int] = None
 
     original_matched_label: Optional[int] = None
+    original_match_distance: Optional[float] = None
     original_gender_faceonnx: Optional[str] = None
 
     # UI поля
@@ -89,9 +90,8 @@ class Face:
             return True
             
         # --- ПРОВЕРКА: Matches ---
-        # Проверяем, изменился ли лейбл сопоставления в extra_data
-        current_match = self.extra_data.get('matched_portrait_cluster_label')
-        if current_match != self.original_matched_label:
+        if (self.extra_data.get('matched_portrait_cluster_label') != self.original_matched_label
+                or self.extra_data.get('match_distance') != self.original_match_distance):
             return True
         # --- ПРОВЕРКА ИЗМЕНЕНИЯ ПОЛА ---
         if self.extra_data.get('gender_faceonnx') != self.original_gender_faceonnx:
@@ -110,6 +110,7 @@ class Face:
         self.original_temp_label = self.temp_cluster_label
         # Фиксируем состояние матчинга
         self.original_matched_label = self.extra_data.get('matched_portrait_cluster_label')
+        self.original_match_distance = self.extra_data.get('match_distance')
         self.original_gender_faceonnx = self.extra_data.get('gender_faceonnx')
 
     @classmethod
@@ -161,14 +162,7 @@ class Face:
         instance = cls(**kwargs)
         instance.extra_data = extra_data
         
-        instance.original_cluster_label = instance.cluster_label
-        instance.original_student_id = instance.student_id
-        instance.original_quality_status = instance.quality_status
-        instance.original_temp_label = instance.temp_cluster_label
-        
-        # Инициализируем исходное состояние матчинга из extra_data
-        instance.original_matched_label = extra_data.get('matched_portrait_cluster_label')
-        instance.original_gender_faceonnx = extra_data.get('gender_faceonnx') 
+        instance.commit_changes()
         
         return instance
 

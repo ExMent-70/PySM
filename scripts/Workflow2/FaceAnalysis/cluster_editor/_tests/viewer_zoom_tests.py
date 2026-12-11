@@ -117,6 +117,32 @@ class ViewerZoomTests(unittest.TestCase):
         self.assertFalse(viewer.next_unrecognized_button.isEnabled())
         self.assertTrue(viewer.prev_button.isEnabled())
 
+    def test_unassign_redraws_only_face_overlays_without_resetting_zoom(self):
+        viewer, strategy = self._open_for_navigation()
+        viewer.data_manager.student_label = lambda _student_id: ""
+        record = viewer.data_manager.records["photo2.jpg"]
+        record.faces[0].cluster_label = 0
+        other = Face([40, 40, 60, 60])
+        other.extra_data["matched_portrait_cluster_label"] = 1
+        record.faces.append(other)
+        viewer.view.scale(1.5, 1.5)
+        transform = viewer.view.transform()
+        viewer.image_loader.request.reset_mock()
+
+        self.assertTrue(strategy.unassign_face(record, 0))
+        viewer.refresh_face_assignments()
+
+        frames = {
+            item.rect().x(): item.pen().color().name()
+            for item in viewer.scene.items()
+            if isinstance(item, QGraphicsRectItem) and item.pen().style() != Qt.PenStyle.NoPen
+        }
+        self.assertEqual(frames, {10: "#ff0000", 40: "#00ff00"})
+        self.assertIn(viewer.pixmap_item, viewer.scene.items())
+        self.assertEqual(viewer.view.transform(), transform)
+        self.assertIsNone(viewer.target_face_index)
+        viewer.image_loader.request.assert_not_called()
+
     def test_galleries_and_other_modes_keep_only_location_buttons(self):
         for mode, from_faces in (("matches", False), ("face", True)):
             with self.subTest(mode=mode, from_faces=from_faces):

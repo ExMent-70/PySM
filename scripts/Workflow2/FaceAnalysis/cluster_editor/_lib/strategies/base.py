@@ -86,6 +86,8 @@ class EditorStrategy(ABC):
         self,
         records: Dict[str, ImageRecord],
         paths_config: Dict[str, Path],
+        *,
+        candidate_revision: Optional[str] = None,
     ) -> Dict[Path, Any]:
         """Return additional JSON payloads that must commit with the main file."""
 

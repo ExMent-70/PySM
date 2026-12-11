@@ -23,10 +23,11 @@ class FaceAddress:
 
 @dataclass(frozen=True)
 class SimilarFace:
-    """A candidate's original address and its distance to the nearest sample."""
+    """An original sample or a candidate with its distance to the nearest sample."""
 
     address: FaceAddress
     distance: float
+    is_source: bool = False
 
 
 class SearchCancelled(Exception):

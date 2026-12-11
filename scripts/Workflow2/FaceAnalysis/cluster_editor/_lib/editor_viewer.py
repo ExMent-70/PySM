@@ -297,14 +297,19 @@ class ImageViewer(QDialog):
         filename = self.filenames[self.current_index]
         record = self.data_manager.records.get(filename)
         face = record.faces[index]
-        if (record.image_type != 'group' or face.is_trash
-                or face.extra_data.get('matched_portrait_cluster_label') is not None):
+        if record.image_type != 'group' or face.is_trash:
             return False
         menu = QMenu(self)
-        menu.addAction("Назначить лицу кластер…").triggered.connect(
-            lambda: window.menu_manager.assign_face_to_cluster(filename, index, face, parent=self)
-        )
+        if face.extra_data.get('matched_portrait_cluster_label') is None:
+            menu.addAction("Назначить лицу кластер…").triggered.connect(
+                lambda: window.menu_manager.assign_face_to_cluster(filename, index, face, parent=self)
+            )
+        else:
+            menu.addAction("Снять назначение").triggered.connect(
+                lambda: window.menu_manager.unassign_face_from_cluster(filename, index, face, parent=self)
+            )
         menu.exec(event.globalPos())
+        menu.deleteLater()
         return True
 
     def _draw_bounding_box(
@@ -409,56 +414,53 @@ class ImageViewer(QDialog):
             logger.warning("Не удалось загрузить изображение для просмотра")
             return
 
-        current_fname = self.filenames[self.current_index]
         self.pixmap_item.setPixmap(QPixmap.fromImage(result.image))
-        if self.draw_boxes:
-            record = self.data_manager.records.get(current_fname)
-            if record:
-                label_entries = []
-                for face in record.faces:
-                    rec_id = face.extra_data.get('matched_portrait_cluster_label')
-                    if rec_id is None:
-                        rec_id = face.cluster_label
-                    if (
-                        rec_id is not None
-                        and str(rec_id) not in ("-1", "trash", "None")
-                        and len(face.bbox) == 4
-                    ):
-                        width = abs(int(face.bbox[2]) - int(face.bbox[0]))
-                        if width:
-                            label_entries.append((str(rec_id), width))
-                label_style = _label_style(label_entries) if self.target_face_index is None else None
-                for i, face in enumerate(record.faces):
-                    tooltip_text = (
-                        self.data_manager.student_label(face.student_id)
-                        or face.temp_child_name
-                        or ""
-                    )
-                    if self.target_face_index is not None:
-                        if i == self.target_face_index:
-                            self._draw_bounding_box(
-                                face.bbox,
-                                is_recognized=True,
-                                tooltip=tooltip_text,
-                            )
-                        continue
-                    rec_id = face.extra_data.get('matched_portrait_cluster_label')
-                    if rec_id is None:
-                        rec_id = face.cluster_label
-                    is_recognized = (
-                        rec_id is not None
-                        and str(rec_id) not in ("-1", "trash", "None")
-                    )
-                    self._draw_bounding_box(
-                        face.bbox,
-                        is_recognized=is_recognized,
-                        text=str(rec_id) if is_recognized else None,
-                        tooltip=tooltip_text,
-                        label_style=label_style,
-                    )
-
+        self._draw_face_overlays()
         self.scene.setSceneRect(self.pixmap_item.boundingRect())
         QTimer.singleShot(0, self.fit_in_view)
+
+    def refresh_face_assignments(self):
+        """Обновляет рамки и переходы без повторной загрузки и сброса зума."""
+        self.target_face_index = None
+        for item in self.scene.items():
+            if item is not self.pixmap_item:
+                self.scene.removeItem(item)
+        self._draw_face_overlays()
+        self._update_unrecognized_buttons()
+
+    def _draw_face_overlays(self):
+        """Рисует рамки по актуальным назначениям лиц текущего снимка."""
+        if not self.draw_boxes or not self.filenames:
+            return
+        record = self.data_manager.records.get(self.filenames[self.current_index])
+        if not record:
+            return
+        matches_group = getattr(self.parent(), 'mode', None) == 'matches' and record.image_type == 'group'
+        face_labels = []
+        label_entries = []
+        for face in record.faces:
+            rec_id = face.extra_data.get('matched_portrait_cluster_label')
+            if rec_id is None and not matches_group:
+                rec_id = face.cluster_label
+            label = str(rec_id) if rec_id is not None and str(rec_id) not in ("-1", "trash", "None") else None
+            face_labels.append(label)
+            if label is not None and len(face.bbox) == 4:
+                width = abs(int(face.bbox[2]) - int(face.bbox[0]))
+                if width:
+                    label_entries.append((label, width))
+
+        label_style = _label_style(label_entries) if self.target_face_index is None else None
+        for index, (face, label) in enumerate(zip(record.faces, face_labels)):
+            if self.target_face_index is not None and index != self.target_face_index:
+                continue
+            tooltip = self.data_manager.student_label(face.student_id) or face.temp_child_name or ""
+            self._draw_bounding_box(
+                face.bbox,
+                is_recognized=label is not None or self.target_face_index is not None,
+                text=label if self.target_face_index is None else None,
+                tooltip=tooltip,
+                label_style=label_style,
+            )
 
     def done(self, result: int) -> None:
         self.image_loader.cancel(self._image_channel)

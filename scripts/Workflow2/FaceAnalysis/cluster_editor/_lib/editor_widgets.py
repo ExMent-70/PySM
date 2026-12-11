@@ -27,11 +27,23 @@ class ClusterDropListWidget(QListWidget):
         self.main_window = parent
         self.drop_target_item = None
 
+    def _accept_drop(self, event: QDropEvent) -> bool:
+        """В matches сброс передаёт запрос, а не перемещает элементы Qt."""
+        if getattr(self.main_window, "mode", None) == "matches":
+            if not event.possibleActions() & Qt.DropAction.CopyAction:
+                event.ignore()
+                return False
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.acceptProposedAction()
+        return True
+
     def dragEnterEvent(self, event: QDropEvent):
         # Просто сообщаем, что виджет в принципе может принимать данные этого типа.
         # Конкретное решение будет приниматься в dragMoveEvent.
         if event.mimeData().hasText():
-            event.acceptProposedAction()
+            self._accept_drop(event)
         else:
             event.ignore()
 
@@ -53,7 +65,7 @@ class ClusterDropListWidget(QListWidget):
         # Явно сообщаем Qt, можно ли выполнить сброс в *данной конкретной точке*.
         # Это изменит курсор и позволит сработать dropEvent.
         if current_item:
-            event.acceptProposedAction() # Разрешаем сброс, курсор изменится на "можно"
+            self._accept_drop(event)
         else:
             event.ignore() # Запрещаем сброс, курсор изменится на "нельзя"
         
@@ -78,10 +90,9 @@ class ClusterDropListWidget(QListWidget):
 
         try:
             source_id, filenames_str = mime_data.split("::", 1)
-            if source_id != target_id:
+            if source_id != target_id and self._accept_drop(event):
                 filenames = filenames_str.split('|')
                 self.itemsDropped.emit(source_id, target_id, filenames)
-                event.acceptProposedAction()
             else:
                 event.ignore()
         except ValueError as e:
@@ -157,7 +168,8 @@ class ImageDragListWidget(QListWidget):
 
         drag.setPixmap(drag_pixmap)
         drag.setHotSpot(QPoint(drag_pixmap.width() // 2, drag_pixmap.height() // 2))
-        drag.exec(Qt.DropAction.MoveAction)
+        action = Qt.DropAction.CopyAction if getattr(main_window, "mode", None) == "matches" else Qt.DropAction.MoveAction
+        drag.exec(action)
        
 class FaceDetailsWidget(QListWidget):
     """

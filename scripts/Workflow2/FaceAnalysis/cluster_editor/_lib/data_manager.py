@@ -314,6 +314,8 @@ class ClusterDataManager:
                     raise ValueError(
                         f"{filename}: student_id {face.student_id} отсутствует в {self.student_roster.path.name}."
                     )
+            if self.strategy.mode_name == "matches" and record.image_type != "portrait":
+                continue
             if record.face_count != 1 or not record.faces:
                 continue
             face = record.faces[0]
@@ -349,7 +351,8 @@ class ClusterDataManager:
                         raise ValueError(f"{filename}: ручной кластер конфликтует с другим кластером ученика.")
             for filename, record in self.records.items():
                 is_reference_record = (
-                    record.face_count == 1
+                    record.image_type == "portrait"
+                    and record.face_count == 1
                     and record.faces
                     and record.faces[0].cluster_label is not None
                 )
@@ -605,6 +608,7 @@ class ClusterDataManager:
                 additional_outputs = self.strategy.build_save_outputs(
                     self.records,
                     paths_config,
+                    candidate_revision=self.candidate_input_revision,
                 )
             except Exception as exc:
                 self.last_error = str(exc)
@@ -680,6 +684,13 @@ class ClusterDataManager:
             filenames=[filename],
             records=self.records
         )
+
+    def unassign_face_match(self, filename: str, face_index: int) -> bool:
+        """Снимает назначение только с указанного группового лица."""
+        record = self.records.get(filename)
+        if self.strategy.mode_name != 'matches' or record is None:
+            return False
+        return self.strategy.unassign_face(record, face_index)
         
     def set_cluster_gender(self, cluster_id: str, gender: str):
         """Принудительно устанавливает пол (gender_faceonnx) для всех лиц портретного кластера."""

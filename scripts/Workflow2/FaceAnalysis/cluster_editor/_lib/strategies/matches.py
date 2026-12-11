@@ -1,27 +1,51 @@
 
 import logging
+from math import isfinite
 from typing import Dict, List, Optional
 from pathlib import Path
 from collections import defaultdict
 
+from _common.match_candidate import CANDIDATE_KEY
 from ..data_models import ImageRecord, Face
 from .base import EditorStrategy, natural_sort_key
 
 logger = logging.getLogger(__name__)
 
 
-def has_assigned_person(record: ImageRecord, cluster_id: str, student_id: str = "",
+def saved_portrait_candidate(face: Face, revision: Optional[str]) -> Optional[dict]:
+    """Возвращает только подсказку для загруженной версии эталонов и векторов."""
+    candidate = face.extra_data.get(CANDIDATE_KEY)
+    if not (revision and isinstance(candidate, dict)
+            and candidate.get('input_revision') == revision
+            and type(candidate.get('cluster_label')) is int
+            and isinstance(candidate.get('student_id'), str)):
+        return None
+    distance = candidate.get('distance')
+    if type(distance) in (float, int) and isfinite(distance):
+        return candidate
+    return None
+
+
+def has_assigned_person(record: ImageRecord, cluster_id: Optional[str], student_id: str = "",
                         exclude_index: Optional[int] = None) -> bool:
     """Проверяет наличие другого лица, уже назначенного тому же ученику."""
     for index, face in enumerate(record.faces):
         if index == exclude_index:
             continue
         label = face.extra_data.get('matched_portrait_cluster_label')
-        if label is not None and str(label) == str(cluster_id):
+        if cluster_id is not None and label is not None and str(label) == str(cluster_id):
             return True
         if student_id and face.student_id == student_id:
             return True
     return False
+
+
+def _clear_match(face: Face) -> None:
+    """Снимает привязку, не меняя исходные данные и подсказку эталона."""
+    face.extra_data['matched_portrait_cluster_label'] = None
+    face.extra_data.pop('manual_person_cluster', None)
+    face.extra_data.pop('match_distance', None)
+    face.student_id = None
 
 
 class MatchesModeStrategy(EditorStrategy):
@@ -90,6 +114,17 @@ class MatchesModeStrategy(EditorStrategy):
                         cache[str(lbl)].add(filename)
         return {k: sorted(list(v), key=natural_sort_key) for k, v in cache.items()}
 
+    def unassign_face(self, record: ImageRecord, face_index: int) -> bool:
+        """Возвращает в «Неопознанные» одно лицо по позиции в записи снимка."""
+        if record.image_type != 'group' or not 0 <= face_index < len(record.faces):
+            return False
+        face = record.faces[face_index]
+        if face.is_trash or face.extra_data.get('matched_portrait_cluster_label') is None:
+            return False
+        _clear_match(face)
+        self.invalidate_cache()
+        return True
+
     def move_images(self, source_id: str, target_id: str, filenames: List[str], 
                     records: Dict[str, ImageRecord], 
                     face_selection_map: Optional[Dict[str, int]] = None,
@@ -105,10 +140,7 @@ class MatchesModeStrategy(EditorStrategy):
                     for face in record.faces:
                         if source_id.isdigit():
                              if str(face.extra_data.get('matched_portrait_cluster_label')) == source_id:
-                                 face.extra_data['matched_portrait_cluster_label'] = None
-                                 face.extra_data.pop('manual_person_cluster', None)
-                                 face.extra_data.pop('match_distance', None)
-                                 face.student_id = None
+                                 _clear_match(face)
             return
 
         new_id_val = int(target_id) if target_id.isdigit() else None
@@ -155,6 +187,8 @@ class MatchesModeStrategy(EditorStrategy):
         self,
         records: Dict[str, ImageRecord],
         paths_config: Dict[str, Path],
+        *,
+        candidate_revision: Optional[str] = None,
     ) -> Dict[Path, object]:
         json_path = paths_config.get("json_path")
         if not json_path:
@@ -211,11 +245,12 @@ class MatchesModeStrategy(EditorStrategy):
                 unmatched_faces = list()
                 for i, face in enumerate(record.faces):
                     if face.extra_data.get('matched_portrait_cluster_label') is None:
+                        candidate = saved_portrait_candidate(face, candidate_revision)
+                        distance = (candidate['distance'] if candidate is not None
+                                    else face.extra_data.get('match_distance', 1.0))
                         unmatched_faces.append({
                             "face_index": i, 
-                            "nearest_match_distance": round(
-                                float(face.extra_data.get('match_distance', 1.0)), 4
-                            )
+                            "nearest_match_distance": round(float(distance), 4)
                         })
                 
                 if unmatched_faces:
