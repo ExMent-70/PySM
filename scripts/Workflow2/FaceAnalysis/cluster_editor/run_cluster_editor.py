@@ -86,6 +86,29 @@ except ImportError as e:
 logger = logging.getLogger(__name__)
 FILTER_SETTINGS_CONTEXT_KEY = "sys_script_settings.claster_editor.filters"
 
+_PHOTO_TYPE_LABELS = {"portrait": "Портрет", "group": "Групповое фото"}
+
+_FACE_INFO_GENDERS = {"female": "женский", "male": "мужской"}
+_FACE_INFO_EYES = {
+    "closed": "закрыт",
+    "squinting": "прищурен",
+    "open": "открыт",
+    "wide open": "широко открыт",
+    "blinking": "моргание",
+}
+_FACE_INFO_MOUTH = {
+    "closed": "закрыт",
+    "slightly open": "слегка открыт",
+    "open": "открыт",
+    "wide open": "широко открыт",
+}
+
+
+def _face_info_state(value: object, labels: dict[str, str]) -> str:
+    """Переводит значение анализа только для отображения в панели."""
+    key = value.strip().casefold().replace("_", " ") if isinstance(value, str) else ""
+    return labels.get(key, "не определён")
+
 
 def _safe_folder_name(value: str, fallback: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip().rstrip(".")
@@ -1466,13 +1489,14 @@ class MainWindow(QMainWindow):
         if not record:
             return
 
+        photo_type = _PHOTO_TYPE_LABELS.get(record.image_type, "—")
         info_html = f"""
         <style>td {{ padding-right: 10px; }}</style>
         <table>
         <tr><td><b>Файл:</b></td><td>{html_module.escape(fname)}</td></tr>
         <tr><td><b>Размер:</b></td><td>{record.original_shape[1]} x {record.original_shape[0]}</td></tr>
         <tr><td><b>Лиц найдено:</b></td><td>{record.face_count}</td></tr>
-        <tr><td><b>Тип:</b></td><td>{record.image_type}</td></tr>
+        <tr><td><b>Тип:</b></td><td>{photo_type}</td></tr>
         """
         
         if record.location_name:
@@ -1599,10 +1623,10 @@ class MainWindow(QMainWindow):
         
         face = record.faces[face_idx]
         
-        # --- ЛОГИКА ОТОБРАЖЕНИЯ ---
-        display_cluster_id = "None"
-        display_name = self.data_manager.student_name(face.student_id) or "---"
+        display_cluster_id = "—"
+        display_name = self.data_manager.student_name(face.student_id) or "—"
         match_distance = None
+        manual_assignment = False
 
         # В matches для группового лица нужен результат сопоставления, не старый портретный кластер.
         if self.mode == 'matches' and record.image_type == 'group':
@@ -1610,62 +1634,60 @@ class MainWindow(QMainWindow):
             if matched_id is not None:
                 display_cluster_id = str(matched_id)
                 match_distance = face.extra_data.get('match_distance')
+                manual_assignment = match_distance is None
         elif face.cluster_label is not None:
             display_cluster_id = str(face.cluster_label)
         elif face.extra_data.get('matched_portrait_cluster_label') is not None:
             display_cluster_id = str(face.extra_data.get('matched_portrait_cluster_label'))
             match_distance = face.extra_data.get('match_distance')
 
-        # Формируем HTML
-        html = f"""
-        <style>td {{ padding-right: 8px; }}</style>
-        <table>
-        <tr><td><b>Внутренний ID:</b></td><td>{face.face_index}</td></tr>
-        <tr><td><b>Позиция:</b></td><td>{face_idx}</td></tr>
-        <tr><td><b>Score (Детекция):</b></td><td>{face.extra_data.get('det_score', 0.0):.4f}</td></tr>
-        """
-        
-        # Атрибуты
-        age = face.extra_data.get('age_faceonnx')
-        gender = face.extra_data.get('gender_faceonnx')
-        if age is not None: html += f"<tr><td><b>Возраст (AI):</b></td><td>{age}</td></tr>"
-        if gender is not None:     
-            # Добавлена визуализация пола из FaceONNX
-            html += f"<tr><td><b>Пол (FaceONNX):</b></td><td>{gender}</td></tr>"
+        html = ["<style>td { padding-right: 8px; }</style><table>"]
 
-        # Beauty score.
-        beauty_score = face.extra_data.get('beauty_faceonnx')
+        def add_row(label, value):
+            html.append(f"<tr><td><b>{label}:</b></td><td>{html_module.escape(str(value))}</td></tr>")
+
+        data = face.extra_data
+        add_row("Внутренний номер лица", face.face_index if face.face_index is not None else "—")
+        add_row("Позиция в записи фото", face_idx)
+        add_row("Уверенность обнаружения", f"{data.get('det_score', 0.0):.4f}")
+
+        age = data.get("age_faceonnx")
+        if age is not None:
+            add_row("Оценка возраста", age)
+        gender = data.get("gender_faceonnx")
+        if gender is not None:
+            add_row("Пол", _face_info_state(gender, _FACE_INFO_GENDERS))
+
+        beauty_score = data.get("beauty_faceonnx")
         if beauty_score is not None:
-             try:
-                 html += f"<tr><td><b>Красота (Beauty):</b></td><td>{int(float(beauty_score))}</td></tr>"
-             except (ValueError, TypeError):
-                 pass
+            try:
+                add_row("Оценка лица", int(float(beauty_score)))
+            except (ValueError, TypeError, OverflowError):
+                pass
 
-        # Состояние глаз и рта.
-        eye_left = face.extra_data.get('eye_left_state')
-        eye_right = face.extra_data.get('eye_right_state')
-        kp_analysis = face.extra_data.get('keypoint_analysis', dict())
-        mouth_state = kp_analysis.get('mouth_state')
-
+        eye_left = data.get("eye_left_state")
+        eye_right = data.get("eye_right_state")
         if eye_left or eye_right:
-            html += f"<tr><td><b>Глаза (Л / П):</b></td><td>{eye_left or '?'} / {eye_right or '?'}</td></tr>"
+            left = _face_info_state(eye_left, _FACE_INFO_EYES)
+            right = _face_info_state(eye_right, _FACE_INFO_EYES)
+            add_row("Глаза (левый / правый)", f"{left} / {right}")
+        kp_analysis = data.get("keypoint_analysis")
+        mouth_state = kp_analysis.get("mouth_state") if isinstance(kp_analysis, dict) else None
         if mouth_state:
-            html += f"<tr><td><b>Рот:</b></td><td>{mouth_state}</td></tr>"
+            add_row("Рот", _face_info_state(mouth_state, _FACE_INFO_MOUTH))
 
-        html += "<tr><td colspan='2'><hr></td></tr>"
-        
-        html += f"<tr><td><b>Cluster ID:</b></td><td>{display_cluster_id}</td></tr>"
-        html += f"<tr><td><b>Ученик:</b></td><td>{html_module.escape(str(display_name))}</td></tr>"
-        html += f"<tr><td><b>student_id:</b></td><td>{html_module.escape(str(face.student_id or '---'))}</td></tr>"
-        
+        html.append("<tr><td colspan='2'><hr></td></tr>")
+        add_row("Номер кластера", display_cluster_id)
+        add_row("Ученик", display_name)
+        add_row("Код ученика", face.student_id or "—")
+
         if match_distance is not None:
-             html += f"<tr><td><b>Дистанция:</b></td><td>{match_distance:.4f}</td></tr>"
-        
-        # Temp ID показываем только для отладки в скобках, или убираем совсем?
-        # По задаче "Temp ID использовать не нужно", поэтому не выводим.
+            add_row("Расстояние до эталона", f"{match_distance:.4f}")
+        elif manual_assignment:
+            html.append("<tr><td colspan='2'><b>Назначено кластеру вручную</b></td></tr>")
 
-        html += "</table>"
-        self.face_info_viewer.setHtml(html)
+        html.append("</table>")
+        self.face_info_viewer.setHtml("".join(html))
 
 
     @Slot(str)

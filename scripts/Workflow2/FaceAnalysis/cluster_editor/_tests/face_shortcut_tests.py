@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from _lib.data_models import Face, ImageRecord
 from _lib.editor_dialogs import CREATE_CLUSTER_RESULT, ClusterSelectionDialog
 from _lib.editor_menus import EditorMenuManager
+from _lib.editor_viewer import ImageViewer
 from _lib.similar_faces import FaceAddress, SimilarFace
 from _lib.similar_faces_dialog import SimilarFacesDialog
 
@@ -142,6 +143,61 @@ class FaceShortcutTests(unittest.TestCase):
         self.assertEqual(manager._face_assignment_actions, [])
         QTest.keyClick(window.image_list_widget, Qt.Key.Key_1)
         manager.assign_face_to_cluster.assert_not_called()
+
+    def _open_image_viewer(self, window, manager, *, allow_face_assignment=True):
+        window.menu_manager = manager
+        window.data_manager.working_dir = Path(".")
+        cache = Mock()
+        cache.source_size.return_value = (100, 100)
+        viewer = ImageViewer(
+            window.data_manager, "photo.jpg", parent=window, target_face_index=0,
+            allow_face_assignment=allow_face_assignment, image_cache=cache, image_loader=Mock(),
+        )
+        self.addCleanup(viewer.reject)
+        viewer.setModal(True)
+        viewer.show()
+        viewer.activateWindow()
+        viewer.view.setFocus()
+        self.app.processEvents()
+        return viewer
+
+    def test_viewer_one_opens_assignment_for_first_available_face(self):
+        window, manager, record, first = self.open_window()
+        trash = Face([30, 30, 45, 45], quality_status="trash")
+        second = Face([50, 50, 70, 70])
+        record.faces.extend([trash, second])
+        viewer = self._open_image_viewer(window, manager)
+
+        QTest.keyClick(viewer.view, Qt.Key.Key_1)
+        manager.assign_face_to_cluster.assert_called_once_with("photo.jpg", 1, first, parent=viewer)
+        first.extra_data["matched_portrait_cluster_label"] = 1
+        QTest.keyClick(viewer.view, Qt.Key.Key_1, Qt.KeyboardModifier.KeypadModifier)
+        self.assertEqual(manager.assign_face_to_cluster.call_args.args, ("photo.jpg", 3, second))
+        self.assertEqual(manager.assign_face_to_cluster.call_args.kwargs, {"parent": viewer})
+        second.extra_data["matched_portrait_cluster_label"] = 2
+        QTest.keyClick(viewer.view, Qt.Key.Key_1)
+        self.assertEqual(manager.assign_face_to_cluster.call_count, 2)
+
+    def test_viewer_one_opens_cluster_selection_dialog_directly(self):
+        window, manager, record, unknown = self.open_window()
+        record.faces.append(Face([50, 50, 70, 70]))
+        manager.assign_face_to_cluster = EditorMenuManager.assign_face_to_cluster.__get__(manager)
+        viewer = self._open_image_viewer(window, manager)
+
+        with patch("_lib.editor_menus.ClusterSelectionDialog") as chooser:
+            chooser.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            QTest.keyClick(viewer.view, Qt.Key.Key_1)
+        chooser.assert_called_once_with(window, viewer, source_face=("photo.jpg", tuple(unknown.bbox)))
+        self.assertIsNone(unknown.extra_data.get("matched_portrait_cluster_label"))
+
+    def test_viewer_one_is_disabled_in_other_modes_and_read_only_preview(self):
+        for mode, allow in (("face", True), ("matches", False)):
+            with self.subTest(mode=mode, allow=allow):
+                window, manager, _, _ = self.open_window(mode=mode)
+                viewer = self._open_image_viewer(window, manager, allow_face_assignment=allow)
+                QTest.keyClick(viewer.view, Qt.Key.Key_1)
+                manager.assign_face_to_cluster.assert_not_called()
+                viewer.reject()
 
 
 class ShortcutTestLoader(QObject):

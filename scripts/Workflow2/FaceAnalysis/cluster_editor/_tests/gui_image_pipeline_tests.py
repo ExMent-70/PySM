@@ -336,15 +336,15 @@ class GuiImagePipelineTests(unittest.TestCase):
             panel = window.face_details_widget
             panel.setFocus()
             self.app.processEvents()
-            self.assertRegex(window.face_info_viewer.toPlainText(), r"Внутренний ID:\s*0")
+            self.assertRegex(window.face_info_viewer.toPlainText(), r"Внутренний номер лица:\s*0")
             QTest.keyClick(panel, Qt.Key.Key_Right)
             self.app.processEvents()
             self.assertIs(panel.currentItem(), second_item)
-            self.assertRegex(window.face_info_viewer.toPlainText(), r"Внутренний ID:\s*1")
+            self.assertRegex(window.face_info_viewer.toPlainText(), r"Внутренний номер лица:\s*1")
             QTest.mouseClick(panel.viewport(), Qt.MouseButton.LeftButton, pos=first_rect.center())
             self.app.processEvents()
             self.assertIs(panel.currentItem(), first_item)
-            self.assertRegex(window.face_info_viewer.toPlainText(), r"Внутренний ID:\s*0")
+            self.assertRegex(window.face_info_viewer.toPlainText(), r"Внутренний номер лица:\s*0")
 
             second_working = root / "Session" / "Output" / "Analysis_Second"
             second_images = second_working / "JPG"

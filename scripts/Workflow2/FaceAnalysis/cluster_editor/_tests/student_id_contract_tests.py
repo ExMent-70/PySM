@@ -169,7 +169,7 @@ class DataManagerTests(unittest.TestCase):
             self.assertTrue(manager.save_data(), manager.last_error)
             saved = json.loads(path.read_text(encoding='utf-8'))['g.jpg']['faces'][0]
             self.assertEqual(saved['matched_portrait_cluster_label'], 1)
-            self.assertEqual(saved['match_distance'], 0.0)
+            self.assertNotIn('match_distance', saved)
             self.assertEqual(saved[CANDIDATE_KEY], candidate)
             self.assertEqual(manager.load_data(), (True, ''))
             manager.unassign_manual_match('g.jpg', '1')
@@ -592,7 +592,7 @@ class MatchesTests(unittest.TestCase):
             main = json.loads((root / 'info_faces.json').read_text(encoding='utf-8'))
             matches = json.loads((root / 'matches_portrait_to_group.json').read_text(encoding='utf-8'))
             errors = json.loads((root / 'error_matches.json').read_text(encoding='utf-8'))
-            self.assertEqual(main['group.jpg']['faces'][0]['match_distance'], 0.0)
+            self.assertNotIn('match_distance', main['group.jpg']['faces'][0])
             self.assertEqual(matches['0']['group_photos'][0]['min_distance'], 0.0)
             self.assertEqual(errors['total'], 0)
             self.assertEqual(errors['unmatched_files'], [])

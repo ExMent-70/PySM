@@ -14,9 +14,9 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import (
     QPixmap, QWheelEvent, QAction, QKeySequence, QPainter, QTransform,
-    QPen, QColor, QBrush
+    QPen, QColor, QBrush, QShortcut
 )
-from PySide6.QtCore import Qt, QTimer, QEvent, Slot
+from PySide6.QtCore import Qt, QTimer, QEvent, QKeyCombination, Slot
 
 from pysm_lib.pysm_theme_api import set_widget_class, theme_api
 from pysm_lib.pysm_image_cache import (
@@ -30,6 +30,16 @@ from .dialog_window_state import bind_dialog_state
 from .strategies.base import natural_sort_key
 
 logger = logging.getLogger(__name__)
+
+def _matches_assignment_window(viewer):
+    """Возвращает редактор только для просмотрщика с разрешённым назначением."""
+    window = viewer.parent()
+    if (viewer.allow_face_assignment and getattr(window, 'mode', None) == 'matches'
+            and getattr(window, 'data_manager', None) is viewer.data_manager
+            and hasattr(window, 'menu_manager')):
+        return window
+    return None
+
 
 def natural_keys(text):
     """Сортировка строк с числами в человеческом порядке."""
@@ -178,6 +188,14 @@ class ImageViewer(QDialog):
         next_action = QAction(self); next_action.setShortcut(QKeySequence(Qt.Key.Key_Right)); next_action.triggered.connect(self.show_next_image)
         close_action = QAction(self); close_action.setShortcut(QKeySequence(Qt.Key.Key_Escape)); close_action.triggered.connect(self.reject)
         self.addActions([prev_action, next_action, close_action])
+        if _matches_assignment_window(self) is not None:
+            assign_shortcut = QShortcut(self)
+            assign_shortcut.setKeys([
+                QKeySequence(Qt.Key.Key_1),
+                QKeySequence(QKeyCombination(Qt.KeyboardModifier.KeypadModifier, Qt.Key.Key_1)),
+            ])
+            assign_shortcut.setAutoRepeat(False)
+            assign_shortcut.activated.connect(self._assign_face_with_shortcut)
 
     def _create_unrecognized_button(self, text: str, *, forward: bool) -> QPushButton:
         """Создаёт навигационную кнопку с акцентом danger из активной темы."""
@@ -283,13 +301,23 @@ class ImageViewer(QDialog):
                 hits.append(((x2 - x1) * (y2 - y1), index))
         return min(hits)[1] if hits else None
 
+    def _assign_face_with_shortcut(self):
+        """Открывает выбор кластера для первого неопознанного лица на снимке."""
+        window = _matches_assignment_window(self)
+        if window is None or not self.filenames:
+            return
+        filename = self.filenames[self.current_index]
+        record = self.data_manager.records.get(filename)
+        if record is None or record.image_type != 'group':
+            return
+        for index, face in enumerate(record.faces):
+            if not face.is_trash and face.extra_data.get('matched_portrait_cluster_label') is None:
+                window.menu_manager.assign_face_to_cluster(filename, index, face, parent=self)
+                return
+
     def _show_face_context_menu(self, event):
-        if not self.allow_face_assignment:
-            return False
-        window = self.parent()
-        if (not window or getattr(window, 'mode', None) != 'matches'
-                or getattr(window, 'data_manager', None) is not self.data_manager
-                or not hasattr(window, 'menu_manager')):
+        window = _matches_assignment_window(self)
+        if window is None:
             return False
         index = self._face_index_at(self.view.mapToScene(event.pos()))
         if index is None:

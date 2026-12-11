@@ -178,7 +178,8 @@ class MatchesModeStrategy(EditorStrategy):
                     face.extra_data.pop('manual_person_cluster', None)
                 face.student_id = target_student_id
                 face.extra_data.pop('matched_child_name', None)
-                face.extra_data['match_distance'] = 0.0
+                # Ручное назначение не измеряет расстояние до эталона.
+                face.extra_data.pop('match_distance', None)
 
     def rename_cluster(self, cluster_id: str, new_name: str, records: Dict[str, ImageRecord]) -> None:
         self.invalidate_cache()

@@ -587,6 +587,9 @@ class GuiTests(unittest.TestCase):
                 root = Path(tmp)
                 w = WindowHarness(root)
                 source = Face([0, 0, 5, 5], face_index=1)
+                source.extra_data["nearest_portrait_candidate"] = {
+                    "cluster_label": 0, "student_id": "A7K3-S001", "distance": 0.1727,
+                }
                 same_photo = Face([6, 6, 9, 9], face_index=0)
                 candidate = Face([0, 0, 5, 5])
                 faces = {"seed.jpg": [source, same_photo], "other.jpg": [candidate]}
@@ -642,6 +645,9 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(source.student_id, "A7K3-S001" if case in (
                     "accept_all", "no_hits", "missing_photo", "missing_vectors") else None)
                 self.assertEqual(candidate.student_id, "A7K3-S001" if case in ("accept_all", "omit_source") else None)
+                self.assertNotIn("match_distance", source.extra_data)
+                self.assertNotIn("match_distance", candidate.extra_data)
+                self.assertEqual(source.extra_data["nearest_portrait_candidate"]["distance"], 0.1727)
                 self.assertIsNone(same_photo.student_id)
                 self.assertFalse(w.data_manager.info_json_path.exists())
                 w.close()

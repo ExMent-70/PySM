@@ -16,7 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import run_cluster_editor
 from run_cluster_editor import MainWindow, _resolve_images_dir
-from _lib.data_models import Face
+from _lib.data_models import Face, ImageRecord
 
 
 def _face(matched_cluster: int | None) -> Face:
@@ -72,9 +72,35 @@ class LocationContextContractTests(unittest.TestCase):
 
 
 class FacePanelOrderTests(unittest.TestCase):
+    def test_photo_info_translates_the_type_without_changing_json_values(self):
+        for image_type, label in (('portrait', 'Портрет'), ('group', 'Групповое фото')):
+            with self.subTest(image_type=image_type):
+                record = ImageRecord('photo.jpg', [], (100, 100), image_type=image_type,
+                                     image_type_override=image_type, face_count=0)
+                window = SimpleNamespace(
+                    mode='matches', data_manager=SimpleNamespace(records={'photo.jpg': record}),
+                    photo_info_viewer=mock.Mock(), _cancel_face_panel_requests=mock.Mock(),
+                    _get_image_path=mock.Mock(return_value=SimpleNamespace(is_file=lambda: False)),
+                )
+                MainWindow._update_face_panel(window, SimpleNamespace(data=lambda _: {'filename': 'photo.jpg'}))
+                html = window.photo_info_viewer.setHtml.call_args.args[0]
+                self.assertIn(f'<b>Тип:</b></td><td>{label}</td>', html)
+                self.assertEqual(record.to_dict()['image_type'], image_type)
+
     def test_group_face_info_uses_match_instead_of_old_portrait_cluster(self):
-        face = Face([0, 0, 10, 10], cluster_label=9,
-                    extra_data={'matched_portrait_cluster_label': 2, 'match_distance': 0.12})
+        data = {
+            'matched_portrait_cluster_label': 2,
+            'match_distance': 0.12,
+            'det_score': 0.8491,
+            'age_faceonnx': 25,
+            'gender_faceonnx': 'Female',
+            'beauty_faceonnx': 15,
+            'eye_left_state': 'Closed',
+            'eye_right_state': 'Squinting',
+            'keypoint_analysis': {'mouth_state': 'slightly_open'},
+        }
+        face = Face([0, 0, 10, 10], cluster_label=9, face_index=0, student_id='A7K3-S001',
+                    extra_data=data.copy())
         photo_item = SimpleNamespace(data=lambda _: {'filename': 'photo.jpg'})
         window = SimpleNamespace(
             mode='matches', image_list_widget=SimpleNamespace(currentItem=lambda: photo_item),
@@ -84,8 +110,44 @@ class FacePanelOrderTests(unittest.TestCase):
         )
         MainWindow._on_face_item_clicked(window, SimpleNamespace(data=lambda _: 0))
         html = window.face_info_viewer.setHtml.call_args.args[0]
-        self.assertIn('<b>Cluster ID:</b></td><td>2</td>', html)
-        self.assertIn('0.1200', html)
+        expected = {
+            'Внутренний номер лица': '0', 'Позиция в записи фото': '0',
+            'Уверенность обнаружения': '0.8491', 'Оценка возраста': '25',
+            'Пол': 'женский', 'Оценка лица': '15',
+            'Глаза (левый / правый)': 'закрыт / прищурен', 'Рот': 'слегка открыт',
+            'Номер кластера': '2', 'Код ученика': 'A7K3-S001', 'Расстояние до эталона': '0.1200',
+        }
+        for label, value in expected.items():
+            self.assertIn(f'<b>{label}:</b></td><td>{value}</td>', html)
+        for old in ('Cluster ID', 'student_id', 'Score', 'FaceONNX', 'Beauty', 'Female', 'None'):
+            self.assertNotIn(old, html)
+        self.assertEqual(face.extra_data, data)
+
+    def test_group_face_info_labels_manual_assignment_without_hiding_measured_zero(self):
+        face = _face(2)
+        photo = SimpleNamespace(data=lambda _: {'filename': 'photo.jpg'})
+        window = SimpleNamespace(
+            mode='matches', image_list_widget=SimpleNamespace(currentItem=lambda: photo),
+            data_manager=SimpleNamespace(records={'photo.jpg': SimpleNamespace(faces=[face], image_type='group')},
+                                         student_name=lambda _: ''),
+            face_info_viewer=SimpleNamespace(setHtml=mock.Mock()),
+        )
+        item = SimpleNamespace(data=lambda _: 0)
+        MainWindow._on_face_item_clicked(window, item)
+        html = window.face_info_viewer.setHtml.call_args.args[0]
+        self.assertIn('Назначено кластеру вручную', html)
+        self.assertNotIn('Расстояние до эталона:', html)
+
+        face.extra_data['match_distance'] = 0.0
+        MainWindow._on_face_item_clicked(window, item)
+        html = window.face_info_viewer.setHtml.call_args.args[0]
+        self.assertIn('0.0000', html)
+        self.assertNotIn('Назначено кластеру вручную', html)
+
+        face.extra_data.clear()
+        MainWindow._on_face_item_clicked(window, item)
+        html = window.face_info_viewer.setHtml.call_args.args[0]
+        self.assertNotIn('Назначено кластеру вручную', html)
 
     def test_error_matches_cluster_shows_unrecognized_faces_first(self) -> None:
         window = MainWindow.__new__(MainWindow)
