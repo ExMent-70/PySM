@@ -99,9 +99,35 @@ class GuiImagePipelineTests(unittest.TestCase):
                 self.assertEqual(filter_layout.getContentsMargins(), info_margins)
                 button_item = filter_layout.itemAt(filter_layout.indexOf(window.btn_reset_filters))
                 self.assertEqual(button_item.alignment(), Qt.AlignmentFlag.AlignLeft)
+
+                faces_header = window.findChild(QFrame, "photoFacesHeader")
+                hint = faces_header.findChild(QLabel, "photoFacesHeaderHint")
+                self.assertIsNotNone(hint)
+                self.assertEqual(
+                    hint.text(),
+                    "Для работы с неопознанными лицами используйте контекстное меню "
+                    "или нажмите на клавиатуре клавишу 1",
+                )
+                self.assertTrue(hint.wordWrap())
+                window.filter_tabs.setFixedWidth(342)
+                window.show()
+                self.app.processEvents()
+                needed_height = hint.heightForWidth(hint.width())
+                self.assertGreater(hint.y(), faces_header.layout().itemAt(0).widget().y())
+                self.assertGreater(needed_height, hint.fontMetrics().height())
+                self.assertGreaterEqual(hint.height(), needed_height)
             finally:
                 window.close()
                 self.app.processEvents()
+
+            for mode in ("face", "location", "cleaning"):
+                with self.subTest(mode=mode):
+                    window = WindowWithoutLoader(working, None, mode, 1, "", "", roster)
+                    try:
+                        self.assertIsNone(window.findChild(QLabel, "photoFacesHeaderHint"))
+                    finally:
+                        window.close()
+                        self.app.processEvents()
 
     def test_restored_search_selects_visible_cluster_and_handles_no_results(self):
         with tempfile.TemporaryDirectory() as tmp:

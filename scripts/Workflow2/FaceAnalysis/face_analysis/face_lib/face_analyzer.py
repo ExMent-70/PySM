@@ -5,17 +5,21 @@ import gc
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import patch
 
 import cv2
 import numpy as np
+import onnxruntime as face_analyzer_ort
 #import datetime
 from insightface.app import FaceAnalysis
+from insightface.model_zoo import model_zoo
 from insightface.utils.storage import ensure_available
 
 
 
 from .config_loader import ConfigManager
 from _common.onnx_manager import ONNXModelManager, suppress_output
+from _common.provider_profile import InferenceProfiler, log_active_providers
 from .attribute_analyzer import AttributeAnalyzer
 from .coordinate_transformer import CoordinateTransformer
 from .face_data_processor_interface import FaceDataProcessorInterface
@@ -54,8 +58,12 @@ class FaceAnalyzer:
         self.det_thresh = self.config_manager.get('model.det_thresh', 0.25)
         self.source_canvas_size = tuple(self.config_manager.get('model.det_size', [1280, 1280]))
         self.save_debug_kps = self.config_manager.get('task_flags.save_debug_kps', False)
+        self._insight_profiles = {}
         
-        self.onnx_manager = ONNXModelManager(self.config_manager.get('provider', dict()))
+        try:
+            self.onnx_manager = ONNXModelManager(self.config_manager.get('provider', dict()))
+        except RuntimeError as exc:
+            raise FaceAnalyzerInitError(str(exc)) from exc
         self._validate_gpu_runtime()
         self.attribute_analyzer = AttributeAnalyzer(self.config_manager, self.onnx_manager)
         
@@ -97,9 +105,10 @@ class FaceAnalyzer:
                 f"выбран: {provider_name}."
             )
 
-        logger.info(
-            "GPU-среда ONNX Runtime проверена "
-            f"(onnxruntime-gpu {gpu_runtime_version}, провайдер: {provider_name})"
+        logger.debug(
+            "Проверен пакет ONNX Runtime "
+            f"(onnxruntime-gpu {gpu_runtime_version}, выбранный провайдер: {provider_name}); "
+            "активация проверяется при загрузке моделей."
         )
 
     def _initialize_insightface(self) -> FaceAnalysis:
@@ -107,6 +116,8 @@ class FaceAnalyzer:
         Базовая загрузка объекта FaceAnalysis. 
         Тяжелая компиляция перенесена в prepare_models.
         """
+        if not hasattr(self, "_insight_profiles"):
+            self._insight_profiles = {}
         provider_name = self.onnx_manager.provider_name
         provider_options = self.onnx_manager.provider_options
         model_root = self.config_manager.get('paths.model_root')
@@ -128,22 +139,96 @@ class FaceAnalyzer:
                 raise FaceAnalyzerInitError(message) from None
 
         try:
-            # Блокируем вывод лишнего спама от библиотеки (C++ stdout/stderr)
-            with suppress_output():
-                app = FaceAnalysis(
-                    name=model_name,
-                    root=model_root,
-                    providers=[provider_name],
-                    provider_options=provider_options
-                )
-                ctx_id = 0 if "ExecutionProvider" in provider_name and "CPU" not in provider_name else -1
-                app.prepare(
-                    ctx_id=ctx_id,
-                    det_thresh=self.det_thresh,
-                    det_size=self.INSIGHTFACE_DETECTOR_SIZE,
-                )
-            
-            logger.info(f"Объект <b>Insightface</b> создан (провайдер: {provider_name})")
+            explicit = bool(self.config_manager.get('provider.provider_name', ''))
+            cuda_available = "CUDAExecutionProvider" in face_analyzer_ort.get_available_providers()
+            can_retry_cuda = provider_name == "TensorrtExecutionProvider" and not explicit and cuda_available
+            device_id = str(self.config_manager.get('provider.device_id', 0))
+
+            def create_app(providers, options):
+                original_session = model_zoo.PickableInferenceSession
+                profiles = {}
+
+                def profiled_session(path, **kwargs):
+                    profiler = InferenceProfiler()
+                    try:
+                        session = original_session(path, sess_options=profiler.options, **kwargs)
+                    except Exception:
+                        profiler.discard()
+                        raise
+                    profiles[id(session)] = (session, profiler)
+                    return session
+
+                try:
+                    with patch.object(model_zoo, "PickableInferenceSession", profiled_session), suppress_output():
+                        instance = FaceAnalysis(name=model_name, root=model_root,
+                                                providers=providers, provider_options=options)
+                        instance.prepare(ctx_id=0, det_thresh=self.det_thresh,
+                                         det_size=self.INSIGHTFACE_DETECTOR_SIZE)
+                except Exception:
+                    for session, profiler in profiles.values():
+                        profiler.finish(session)
+                    raise
+                for session, profiler in self._insight_profiles.values():
+                    profiler.finish(session)
+                self._insight_profiles = profiles
+                return instance
+
+            providers = [provider_name]
+            options = list(provider_options)
+            if provider_name == "TensorrtExecutionProvider" and cuda_available:
+                providers.append("CUDAExecutionProvider")
+                options.append({"device_id": device_id})
+            try:
+                app = create_app(providers, options)
+            except Exception:
+                if not can_retry_cuda:
+                    raise
+                logger.debug("Не удалось создать сессии InsightFace с TensorRT; повторная попытка с CUDA.")
+                app = create_app(["CUDAExecutionProvider"], [{"device_id": device_id}])
+
+            def get_sessions(instance):
+                if not instance.models:
+                    raise FaceAnalyzerInitError("Модели InsightFace не загружены.")
+                sessions = {}
+                for name, model in instance.models.items():
+                    session = getattr(model, "session", None)
+                    if session is None:
+                        raise FaceAnalyzerInitError(f"Невозможно проверить ONNX provider модели {name}.")
+                    sessions[name] = session.get_providers()
+                return sessions
+
+            sessions = get_sessions(app)
+            if can_retry_cuda and any(not ({"TensorrtExecutionProvider", "CUDAExecutionProvider"} & set(active))
+                                      for active in sessions.values()):
+                logger.debug("TensorRT и CUDA не активировались; повторная загрузка InsightFace с CUDA.")
+                del app
+                for old_session, profiler in self._insight_profiles.values():
+                    profiler.finish(old_session)
+                self._insight_profiles.clear()
+                old_session = None
+                gc.collect()
+                app = create_app(["CUDAExecutionProvider"], [{"device_id": device_id}])
+                sessions = get_sessions(app)
+
+            fallback_names = []
+            for name, active in sessions.items():
+                if provider_name not in active:
+                    if can_retry_cuda and "CUDAExecutionProvider" in active:
+                        fallback_names.append(name)
+                    else:
+                        raise FaceAnalyzerInitError(f"ONNX provider {provider_name} не активировался для {name}; провайдеры сессии: {active}.")
+                logger.debug("InsightFace %s: активные провайдеры сессии: %s", name, ", ".join(active))
+
+            if can_retry_cuda and all("TensorrtExecutionProvider" not in active for active in sessions.values()):
+                self.onnx_manager.provider_name = "CUDAExecutionProvider"
+                self.onnx_manager.provider_options = [{"device_id": device_id}]
+            if fallback_names:
+                if len(fallback_names) == len(sessions):
+                    logger.warning("TensorRT не активировался; модели InsightFace используют CUDA provider.")
+                else:
+                    logger.warning("TensorRT не активировался для %d из %d моделей InsightFace; для них активен CUDA provider.",
+                                   len(fallback_names), len(sessions))
+            logger.debug("InsightFace создан; провайдеры сессий проверены.")
             return app
         except Exception as e:
             message = f"Не удалось инициализировать модель InsightFace '{model_name}'. Причина: {e}"
@@ -219,9 +304,15 @@ class FaceAnalyzer:
                         logger.warning(f"{icon_warning}️ не удалось прогреть модель '{name}': {e}")
 
             # 3. Прогрев наших кастомных атрибутов
+            executed_providers = set()
             if self.attribute_analyzer.is_enabled:
                 logger.info("<br><b><i>Загрузка моделей атрибутов...</i></b>")
-                self.attribute_analyzer.preload_models()
+                executed_providers.update(self.attribute_analyzer.preload_models())
+
+            for session, profiler in self._insight_profiles.values():
+                executed_providers.update(profiler.finish(session))
+            self._insight_profiles.clear()
+            log_active_providers(executed_providers)
             
             logger.info("<b>Все модели AI готовы к работе</b><br>")
 

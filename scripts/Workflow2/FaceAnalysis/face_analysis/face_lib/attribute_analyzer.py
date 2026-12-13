@@ -15,6 +15,7 @@ import numpy as np
 from .config_loader import ConfigManager
 from .face_data_processor_interface import FaceDataProcessorInterface
 from _common.onnx_manager import ONNXModelManager
+from _common.provider_profile import InferenceProfiler
 
 logger = logging.getLogger(__name__)
 
@@ -96,14 +97,15 @@ class AttributeAnalyzer:
                     logger.error(f"Файл модели для '{task_name}' не найден: {model_path}")
                     continue
                 info[task_name] = {"path": model_path, **meta}
-        logger.info(f"AttributeAnalyzer сконфигурирован для анализа: <b>{list(info.keys())}</b>")
+        logger.debug("Атрибуты для анализа: %s", list(info))
         return info
 
     def preload_models(self):
         """
         Принудительно загружает и ПРОГОНЯЕТ модели (Warmup inference).
         """
-        if not self.is_enabled: return
+        if not self.is_enabled: return set()
+        executed_providers = set()
         dummy_shapes = {
             "gender": (1, 3, 224, 224),
             "age": (1, 3, 224, 224),
@@ -112,9 +114,11 @@ class AttributeAnalyzer:
             "eyeblink": (1, 26, 34, 1)
         }
         for task_name, model_info in self.models_info.items():
+            profiler = InferenceProfiler()
+            session = None
             try:
                 # 1. Получение сессии (загрузка файла)
-                session = self.onnx_manager.get_session(model_info["path"])
+                session = self.onnx_manager.get_session(model_info["path"], session_options=profiler.options)
                 if not session: continue
 
                 # 2. Выполнение dummy-прогона (компиляция графа)
@@ -130,6 +134,12 @@ class AttributeAnalyzer:
                 session.run(None, feed)
             except Exception as e:
                 logger.warning(f"Ошибка при прогреве модели '{task_name}': {e}")
+            finally:
+                if session is None:
+                    profiler.discard()
+                else:
+                    executed_providers.update(profiler.finish(session))
+        return executed_providers
 
 
     # --- Методы предобработки ---

@@ -38,17 +38,24 @@ except ImportError:
         pass
 
 
-def _add_section_header(layout: QVBoxLayout, name: str, text: str) -> QLabel:
-    """Добавляет однострочный заголовок в стиле окна выбора кластера."""
+def _add_section_header(layout: QVBoxLayout, name: str, text: str, *, hint: str = "") -> QLabel:
+    """Добавляет заголовок в стиле окна выбора кластера с необязательной подсказкой."""
     header = information_block(layout.parentWidget(), name, "collection_info")
-    header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-    row = QHBoxLayout(header)
-    row.setContentsMargins(12, 8, 12, 8)
+    header.setSizePolicy(QSizePolicy.Policy.Preferred,
+                         QSizePolicy.Policy.Preferred if hint else QSizePolicy.Policy.Fixed)
+    content = QVBoxLayout(header) if hint else QHBoxLayout(header)
+    content.setContentsMargins(12, 8, 12, 8)
     label = QLabel(text, header)
     # Длинное название кластера не должно фиксировать минимальную ширину панели.
     label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     emphasize(label, 2)
-    row.addWidget(label)
+    content.addWidget(label)
+    if hint:
+        content.setSpacing(3)
+        hint_label = QLabel(hint, header)
+        hint_label.setObjectName(f"{name}Hint")
+        hint_label.setWordWrap(True)
+        content.addWidget(hint_label)
     layout.addWidget(header)
     return label
 
@@ -173,7 +180,12 @@ class EditorUIBuilder:
             window.photo_info_viewer.setReadOnly(True)
             right_layout.addWidget(window.photo_info_viewer, 15) 
             
-            _add_section_header(right_layout, "photoFacesHeader", "Лица на фото")
+            faces_hint = (
+                "Для работы с неопознанными лицами используйте контекстное меню "
+                "или нажмите на клавиатуре клавишу 1"
+                if window.mode == "matches" else ""
+            )
+            _add_section_header(right_layout, "photoFacesHeader", "Лица на фото", hint=faces_hint)
             window.face_details_widget = FaceDetailsWidget(window, mode=window.mode)
             if IS_MANAGED_RUN: set_widget_class(window.face_details_widget, "face-panel")
             
