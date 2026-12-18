@@ -110,6 +110,12 @@ def get_config() -> argparse.Namespace:
         default=95,
         help="Качество сохранения JPEG (0-100)."
     )
+    parser.add_argument(
+        "--a_r2j_existing_file",
+        choices=["skip", "overwrite"],
+        default="overwrite",
+        help="Действие при существующем JPEG: skip — пропустить, overwrite — перезаписать.",
+    )
     
     # Новые аргументы для управления рекурсией
     parser.add_argument(
@@ -130,7 +136,17 @@ def get_config() -> argparse.Namespace:
     )
 
     if IS_MANAGED_RUN and ConfigResolver:
-        return ConfigResolver(parser).resolve_all()
+        class Raw2JpegConfigResolver(ConfigResolver):
+            """Не трактует выбор действия для существующего файла как путь."""
+
+            def _process_string_value(self, param_name, value):
+                if param_name == "a_r2j_existing_file":
+                    if self._is_managed and isinstance(value, str) and value:
+                        return self._context.resolve_template(value)
+                    return value
+                return super()._process_string_value(param_name, value)
+
+        return Raw2JpegConfigResolver(parser).resolve_all()
     return parser.parse_args()
 
 
@@ -179,12 +195,15 @@ class ImageExporter:
     Инкапсулирует логику масштабирования и сохранения изображений.
     Использует стратегии извлечения на основе расширения файла.
     """
-    def __init__(self, jpeg_quality: int, preview_size: int):
+    def __init__(self, jpeg_quality: int, preview_size: int, existing_file: str = "overwrite"):
         if not 0 <= jpeg_quality <= 100:
             raise ValueError("jpeg_quality должно быть в диапазоне от 0 до 100.")
         
         self.jpeg_quality = jpeg_quality
         self.preview_size = preview_size
+        if existing_file not in ("skip", "overwrite"):
+            raise ValueError("existing_file должно быть skip или overwrite.")
+        self.existing_file = existing_file
         
         # Реестр стратегий (Open/Closed Principle)
         self.extractors = dict()
@@ -199,27 +218,30 @@ class ImageExporter:
         input_dir: Path, 
         output_dir: Path, 
         keep_structure: bool
-    ) -> Tuple[bool, str]:
+    ) -> Tuple[str, str]:
         """Оркестратор: извлекает, ресайзит и сохраняет файл."""
         try:
             output_jpeg_path = self._build_output_path(
                 source_path, input_dir, output_dir, keep_structure
             )
         except Exception as e:
-            return False, f"Ошибка при формировании пути для {source_path.name}: {e}"
+            return "error", f"Ошибка при формировании пути для {source_path.name}: {e}"
+
+        if self.existing_file == "skip" and output_jpeg_path.is_file():
+            return "skipped", f"JPEG уже существует: {output_jpeg_path}"
 
         suffix = source_path.suffix.lower()
         extractor = self.extractors.get(suffix)
 
         if not extractor:
-            return False, f"Пропущен (неподдерживаемый формат): {source_path.name}"
+            return "error", f"Пропущен (неподдерживаемый формат): {source_path.name}"
 
         try:
             # Получаем изображение через соответствующую стратегию
             pil_image = extractor.extract(source_path)
             
             if not pil_image:
-                return False, f"Не удалось извлечь изображение из {source_path.name}"
+                return "error", f"Не удалось извлечь изображение из {source_path.name}"
 
             # Гарантированное закрытие ресурса (защита от утечек памяти)
             try:
@@ -229,7 +251,7 @@ class ImageExporter:
                     pil_image.close()
 
         except Exception as e:
-            return False, f"Ошибка при обработке {source_path.name}: {e}"
+            return "error", f"Ошибка при обработке {source_path.name}: {e}"
 
     def _build_output_path(
         self, 
@@ -249,7 +271,7 @@ class ImageExporter:
         # Плоская структура
         return output_dir / f"{source_path.stem}.jpg"
 
-    def _resize_and_save(self, pil_image: Image.Image, source_name: str, output_path: Path) -> Tuple[bool, str]:
+    def _resize_and_save(self, pil_image: Image.Image, source_name: str, output_path: Path) -> Tuple[str, str]:
         """Выполняет масштабирование и сохранение изображения в JPEG."""
         width, height = pil_image.size
         long_side = max(width, height)
@@ -262,14 +284,24 @@ class ImageExporter:
 
         icc_profile = pil_image.info.get("icc_profile")
 
-        pil_image.save(
-            output_path,
-            format="JPEG",
-            quality=self.jpeg_quality,
-            dpi=(300, 300),
-            icc_profile=icc_profile,
-        )
-        return True, f"{source_name} -> {output_path.name}"
+        save_options = dict(format="JPEG", quality=self.jpeg_quality,
+                            dpi=(300, 300), icc_profile=icc_profile)
+        if self.existing_file == "skip":
+            try:
+                stream = output_path.open("xb")
+            except FileExistsError:
+                if output_path.is_file():
+                    return "skipped", f"JPEG уже существует: {output_path}"
+                raise
+            try:
+                with stream:
+                    pil_image.save(stream, **save_options)
+            except Exception:
+                output_path.unlink(missing_ok=True)
+                raise
+        else:
+            pil_image.save(output_path, **save_options)
+        return "success", f"{source_name} -> {output_path.name}"
 
 
 # --- Блок 7: Вспомогательные функции (Бизнес-логика и UI) ---
@@ -336,10 +368,12 @@ def main():
     # 4. Запуск многопоточной обработки
     exporter = ImageExporter(
         jpeg_quality=config.a_r2j_jpeg_quality,
-        preview_size=config.a_r2j_preview_size
+        preview_size=config.a_r2j_preview_size,
+        existing_file=config.a_r2j_existing_file,
     )
 
     success_count = 0
+    skipped_count = 0
     error_count = 0
     is_interrupted = False
 
@@ -361,9 +395,11 @@ def main():
             for future in as_completed(futures, timeout=None):
                 path = futures[future]
                 try:
-                    success, message = future.result()
-                    if success:
+                    status, message = future.result()
+                    if status == "success":
                         success_count += 1
+                    elif status == "skipped":
+                        skipped_count += 1
                     else:
                         error_count += 1
                         logger.warning(message)
@@ -372,7 +408,7 @@ def main():
                     logger.error(f"Критическая ошибка при обработке файла {path.name}: {e}")
                 finally:
                     progress_bar.update(1)
-                    progress_bar.set_postfix(ok=success_count, failed=error_count)
+                    progress_bar.set_postfix(ok=success_count, skipped=skipped_count, failed=error_count)
 
     except KeyboardInterrupt:
         logger.warning("\n[ВНИМАНИЕ] Процесс был принудительно остановлен пользователем!")
@@ -384,6 +420,11 @@ def main():
         executor.shutdown(wait=False, cancel_futures=True)
 
     # 5. Формирование отчета
+    logger.info(
+        f"Создано или перезаписано JPEG: <b>{success_count}</b>; "
+        f"пропущено (JPEG уже существует): <b>{skipped_count}</b>; "
+        f"ошибок: <b>{error_count}</b>."
+    )
     build_ui_report(input_dir, output_dir)
     
     if not IS_MANAGED_RUN:
