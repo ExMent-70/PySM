@@ -1,7 +1,8 @@
-"""Two read-only photo views for reviewing and publishing assignments."""
+"""Review, edit and publish personal placements without moving files."""
 from __future__ import annotations
 
 from html import escape
+from copy import deepcopy
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
@@ -16,7 +17,7 @@ from .assignment_core import normalize_exclude_dirs
 from .constants import ITEM_NUMBER_ROLE, ITEM_PATHS_ROLE, ITEM_STUDENT_ROLE, ITEM_LOCATION_ROLE
 from .image_pipeline import PhotoSelectionImagePipeline
 from .models import PhotoSelectionSessionState
-from .roster import load_roster
+from .placement_header import PlacementHeader
 from .ui_widgets import ImagePreviewLabel
 from .workers import BuildRequest, OperationOutcome, PhotoSelectionOperationWorker
 from .signatures import file_signature
@@ -28,9 +29,10 @@ from .export_service import ExportMixin
 from .preview_service import PreviewMixin
 from .report_builder import ReportMixin
 from .window_base import WindowBase
+from .virtual_editor import VirtualEditorMixin
 
 
-class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMixin, WindowBase):
+class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMixin, WindowBase):
     """Review logical locations and publish assignments without moving files."""
     OPERATION = "build"
     ACTION_TITLE = "Создать план вёрстки"
@@ -39,7 +41,7 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
     def __init__(self, config):
         super().__init__()
         self.config = config
-        self.roster = load_roster(Path(config.student_list_file))
+        self.roster = None
         self.selection_path = Path(config.analysis_dir) / "photo_selection.json"
         self.assignment_path = Path(config.analysis_dir) / "photo_assignments.json"
         self.state = PhotoSelectionSessionState()
@@ -60,7 +62,8 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
         self.left_panel = QWidget()
         left_layout = QVBoxLayout(self.left_panel)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.addWidget(QLabel(f"Список: {self.roster.list_id} | Фотосессия: {config.photo_session}"))
+        self.roster_label = QLabel(f"Фотосессия: {config.photo_session}")
+        left_layout.addWidget(self.roster_label)
         self.view_tabs = QTabWidget()
         self.photo_table = QTreeWidget()
         self._configure_tree(self.photo_table, ["Номер", "Локация", "Источник", "Распознано", "Назначено", "Файлы"], (85, 110, 95, 210, 210, 240))
@@ -81,10 +84,17 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
         self.report.setOpenLinks(False)
         self.report.anchorClicked.connect(self._open_report_link)
         self.report.setMinimumWidth(320)
+        preview_panel = QWidget()
+        preview_layout = QVBoxLayout(preview_panel)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        self.placement = PlacementHeader()
+        self.placement.hide()
+        preview_layout.addWidget(self.placement)
         self.preview = ImagePreviewLabel(self._image_pipeline.loader)
+        preview_layout.addWidget(self.preview, 1)
         self.right_splitter = QSplitter(Qt.Orientation.Vertical)
         self.right_splitter.addWidget(self.report)
-        self.right_splitter.addWidget(self.preview)
+        self.right_splitter.addWidget(preview_panel)
         self.right_splitter.setSizes([390, 300])
         right_layout.addWidget(self.right_splitter, 1)
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -102,6 +112,7 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
         self.personal_legend.setWordWrap(True)
         self.personal_legend.setVisible(False)
         left_layout.addWidget(self.personal_legend)
+        self._init_editor(right_layout)
         self.assignment_buttons = QWidget()
         buttons = QHBoxLayout(self.assignment_buttons)
         buttons.setContentsMargins(0, 0, 0, 0)
@@ -113,6 +124,9 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
             button.setIcon(icons.get_qicon(icon_name, 20))
             button.setIconSize(QSize(20, 20))
             button.clicked.connect(handler)
+            if title == self.ACTION_TITLE:
+                self.publish_button = button
+                button.setEnabled(False)
             buttons.addWidget(button)
         right_layout.addWidget(self.assignment_buttons)
         self._restore_window_state()
@@ -121,6 +135,15 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
     def _set_busy(self, busy):
         self.view_tabs.setEnabled(not busy)
         self.assignment_buttons.setEnabled(not busy)
+        self.editor.setEnabled(not busy)
+        self.placement.cards.setEnabled(not busy)
+        if busy:
+            self.progress_bar.setRange(0, 0)
+            self.progress_timer.start(500)
+        else:
+            self.progress_timer.stop()
+            self.progress_bar.hide()
+            self.progress_label.hide()
 
     def perform_operation(self):
         self._start_operation(self.OPERATION)
@@ -129,12 +152,11 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
         """Reload inputs and prevent calls to another stage's operation."""
         if operation not in {"refresh", self.OPERATION}:
             raise ValueError("Эта операция недоступна в данном скрипте.")
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None:
             if operation == "refresh":
                 self._refresh_pending = True
             return
         try:
-            self.roster = load_roster(Path(self.config.student_list_file))
             request = self._operation_request()
             worker = PhotoSelectionOperationWorker(request, operation, self)
         except Exception as exc:
@@ -144,8 +166,11 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
         self._set_busy(True)
         self._worker = worker
         worker.stageChanged.connect(self._show_worker_stage)
-        worker.completed.connect(self._operation_completed)
-        worker.failed.connect(self._operation_error)
+        worker.progressChanged.connect(self._update_progress)
+        self._outcome = None
+        self._worker_error = None
+        worker.completed.connect(self._capture_result)
+        worker.failed.connect(self._capture_error)
         worker.finished.connect(self._operation_finished)
         worker.start()
 
@@ -206,6 +231,19 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
             QMessageBox.information(self, "Операция выполняется", "Дождитесь завершения операции.")
             event.ignore()
             return
+        if self.manual_dirty:
+            answer = self._confirm_close()
+            if answer == QMessageBox.StandardButton.Save:
+                event.ignore()
+                self._close_on_save = True
+                self.perform_operation()
+                return
+            if answer != QMessageBox.StandardButton.Discard:
+                event.ignore()
+                return
+            self._discarded = True
+            self.state.build_result.virtual = deepcopy(self._saved_virtual)
+            self.state.assignments_dirty = not self._assignment_file_matches_result(self.state.build_result)
         self._accept_close(event)
 
     def _configure_tree(
@@ -233,6 +271,7 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
         header = table.header()
         header.setSectionsMovable(False)
         header.setSortIndicatorShown(True)
+        header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         for column in range(table.columnCount()):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
         for column, width in enumerate(widths):
@@ -255,19 +294,21 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
             selection_signature=file_signature(self.selection_path),
             session_name=self.config.session_name,
             photo_session=self.config.photo_session,
+            draft=deepcopy(self.state.build_result.virtual) if self.state.build_result else None,
+            plan_version=self._plan_version,
+            confirmed_stale=self._confirmed_stale,
+            list_id=self.roster.list_id if self.roster else "",
         )
 
     def _show_worker_stage(self, message: str) -> None:
-        self.report.setHtml(
-            self._message_header_html()
-            + f"<h3>Выполнение операции</h3><p>{escape(message)}</p>"
-        )
+        self.progress_label.setText(message)
+        self.progress_bar.setRange(0, 0)
 
     def _operation_error(self, message: str) -> None:
-        self.state.build_result = None
-        self.photo_table.clear()
-        self.student_location_table.setRowCount(0)
-        self.preview.show_message("Предпросмотр недоступен из-за ошибки проверки")
+        self._close_on_save = False
+        self.state.assignments_dirty = True
+        if self.state.build_result is None:
+            self.preview.show_message("Предпросмотр недоступен из-за ошибки проверки")
         self.report.setHtml(
             self._message_header_html()
             + f"<h3 style='color:#b00020'>Ошибка</h3><p>{escape(message)}</p>"
@@ -275,12 +316,17 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
         QMessageBox.critical(self, "Обработка фотографий", message)
 
     def _operation_completed(self, outcome: OperationOutcome) -> None:
+        """Apply a current result and sync sources only after successful publication."""
         try:
             analysis_current = outcome.analysis_signature == analysis_version(
                 Path(self.config.analysis_dir) / "info_faces.json")
         except OSError:
             analysis_current = False
-        if outcome.selection_signature != file_signature(self.selection_path) or not analysis_current:
+        if not outcome.assignment_saved and (
+            outcome.outdated or outcome.selection_signature != file_signature(self.selection_path)
+            or not analysis_current
+        ):
+            self._close_on_save = False
             self.state.assignments_dirty = True
             self._refresh_pending = True
             self.report.setHtml(
@@ -293,25 +339,56 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
         selected = (self._selection_key(self.photo_table.currentItem()),
                     self.student_location_table.selection_key())
         self.state.build_result = outcome.result
+        self.roster = outcome.roster
+        self.roster_label.setText(f"Список: {self.roster.list_id} | Фотосессия: {self.config.photo_session}")
+        self._plan_version = outcome.plan_version
+        self.publish_button.setEnabled(True)
+        if self._saved_virtual is None:
+            self._saved_virtual = deepcopy(outcome.result.virtual)
         self._preview_by_stem = dict(outcome.preview_by_stem or {})
         if outcome.copy_summary is not None:
             self.state.copy_summary = outcome.copy_summary
+        context_failed = False
         if outcome.assignment_saved:
             self.state.assignments_dirty = False
+            previous = self._saved_virtual.names
+            self._saved_virtual = deepcopy(outcome.result.virtual)
+            if previous or outcome.result.virtual.names or self._pending_context_names:
+                context_failed = not self._sync_locations(outcome.result, previous)
+                if context_failed:
+                    self._close_on_save = False
         elif outcome.operation == "refresh" and self.OPERATION == "build":
-            self.state.assignments_dirty = self.state.assignments_dirty or not self._assignment_file_matches_result(
-                outcome.result
-            )
+            self.state.assignments_dirty = not self._assignment_file_matches_result(outcome.result)
         elif outcome.operation == "copy":
             self.state.assignments_dirty = True
+        self._show_worker_stage("Заполнение таблицы фотографий…")
         self.preview.show_message("Выберите фотографию для предпросмотра")
         self._render_assignment_views()
         self._restore_selection(self.photo_table, selected[0])
         self.student_location_table.restore_selection(selected[1])
         self._on_assignment_tab_changed()
-        if outcome.operation == "refresh":
+        self.progress_timer.stop()
+        self.progress_label.hide()
+        self.progress_bar.hide()
+        if outcome.operation == "refresh" or context_failed:
             return
+        if not outcome.assignment_saved:
+            conflicts = outcome.result.virtual.conflicts(outcome.result.real_names)
+            if conflicts:
+                self._close_on_save = False
+                QMessageBox.warning(self, "Совпадение названий",
+                                    "Переименуйте виртуальные кластеры: " + ", ".join(conflicts))
+                return
+            if outcome.stale and not outcome.result.has_errors:
+                message = "Исключить неактуальные переносы и сохранить план?\n\n" + self._obsolete_text(outcome.stale)
+                self._retry_save = self._confirm_action(message, "Исключить и сохранить")
+                if self._retry_save:
+                    self._confirmed_stale = outcome.stale
+                    return
+                self._close_on_save = False
+                return
         if outcome.result.has_errors:
+            self._close_on_save = False
             QMessageBox.warning(
                 self,
                 "Обработка фотографий",
@@ -325,25 +402,31 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
             message = "Список назначений сформирован."
         if outcome.assignment_saved:
             message += f"\nФайл создан:\n{self.assignment_path}"
-        QMessageBox.information(self, "Обработка фотографий", message)
+        if not self._close_on_save:
+            QMessageBox.information(self, "Обработка фотографий", message)
 
     def _on_assignment_tab_changed(self, *_):
         """Refresh the selected cell's details when switching between views."""
         personal = self.view_tabs.currentWidget() is self.student_location_table
         self.personal_legend.setVisible(personal)
+        self.placement.setVisible(personal)
+        self.editor.setVisible(personal)
         if personal:
             self._on_personal_selection()
         elif self.photo_table.currentItem() is not None:
             self._on_assignment_item_changed(self.photo_table.currentItem(), None)
         else:
+            self.preview.show_message("Выберите фотографию для предпросмотра")
             self._render_assignment_summary()
 
     def _on_personal_selection(self):
         """Use existing report and preview services for a matrix cell or photo line."""
+        self._update_editor()
         table = self.student_location_table
         item = table.currentItem()
         result = self.state.build_result
         if item is None or result is None:
+            self.preview.show_message("Выберите фотографию для предпросмотра")
             self._render_assignment_summary()
             return
         number = table.selected_number()
@@ -396,12 +479,35 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
                 return
             pending.extend(item.child(i) for i in range(item.childCount()))
 
+    def _capture_result(self, outcome):
+        self._outcome = outcome
+
+    def _capture_error(self, message):
+        self._worker_error = message
+
     def _operation_finished(self) -> None:
+        # Show modal prompts only after finished, so a nested Qt event loop cannot
+        # close this window or start another worker while the user is deciding.
         worker = self._worker
-        self._worker = None
-        self._set_busy(False)
-        if worker is not None:
+        try:
+            if self._worker_error or self._outcome is None:
+                self._operation_error(self._worker_error or "Не получен результат расчёта.")
+            else:
+                self._operation_completed(self._outcome)
+        finally:
+            self._outcome = None
+            self._worker = None
+            self._set_busy(False)
             worker.deleteLater()
+        if self._retry_save:
+            self._retry_save = False
+            self.perform_operation()
+            return
+        self._confirmed_stale = ()
+        if self._close_on_save:
+            self._close_on_save = False
+            self.close()
+            return
         if self._refresh_pending:
             self._refresh_pending = False
             QTimer.singleShot(0, self.refresh_async)
@@ -431,7 +537,8 @@ class AssignmentWindow(ReportMixin, AssignmentViewsMixin, PreviewMixin, ExportMi
 
         self._emit_final_log_once()
         self._save_window_state()
-        self.preview.cancel_requests()
+        # A final layout resize must not queue another JPG after shutdown starts.
+        self.preview.show_message("")
         if self._image_pipeline.shutdown():
             event.accept()
             return

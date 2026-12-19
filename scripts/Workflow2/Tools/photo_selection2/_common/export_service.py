@@ -95,14 +95,11 @@ class ExportMixin:
         for student in sorted(self.roster.students, key=lambda item: item.display_name.casefold()):
             files_by_location: dict[str, list[str]] = {}
             for location in locations:
-                values: set[str] = set()
+                values = []
                 for record in record_index.get((student.student_id, location), []):
                     layout_paths = layout_paths_by_number[record.number]
-                    if layout_paths:
-                        values.update(layout_paths)
-                    else:
-                        values.add(record.number)
-                files_by_location[location] = sorted(values, key=str.casefold)
+                    values.extend(layout_paths or [record.number])
+                files_by_location[location] = list(dict.fromkeys(values))
             students.append((student, files_by_location))
         return locations, students
 

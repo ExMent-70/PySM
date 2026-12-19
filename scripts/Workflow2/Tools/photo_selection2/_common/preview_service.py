@@ -19,9 +19,23 @@ class PreviewMixin:
         expected_stem = Path(record.analysis_filename).stem.casefold()
         return self._preview_by_stem.get(expected_stem)
 
+    def _virtual_covers(self, result) -> dict[str, str]:
+        """Pick a stable existing cover per column from the catalog's flat JPG folder."""
+        root = Path(self.config.analysis_dir) / "JPG"
+        covers = dict.fromkeys(result.virtual.names, "")
+        chosen = {}
+        for (_, number), name in result.virtual.moves.items():
+            if name in chosen and number >= chosen[name]:
+                continue
+            preview = self._find_preview_jpg(number)
+            if preview is not None and preview.parent == root and preview.is_file():
+                covers[name] = preview.name
+                chosen[name] = number
+        return covers
+
     def _show_preview_for_number(self, number: str) -> None:
         preview_path = self._find_preview_jpg(number)
-        if preview_path is None:
+        if preview_path is None or not preview_path.is_file():
             self.preview.show_message(f"JPG для номера {number} не найден в папке анализа")
             return
         self.preview.show_image(preview_path)
@@ -65,7 +79,8 @@ class PreviewMixin:
         candidates: list[tuple[str, PhotoRecord]] = []
         for number in result.assignments.get(student_id, []):
             record = result.records.get(number)
-            if record and (location is None or record.location == location):
+            if record and (location is None or
+                           result.location_for(student_id, number).casefold() == location.casefold()):
                 candidates.append((number, record))
         if location is None:
             for number, record in candidates:

@@ -119,7 +119,8 @@ class StageTests(unittest.TestCase):
             if hasattr(window, "_worker"):
                 self.wait(lambda: window._worker is None)
             with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard), \
-                 patch.object(ImportWindow, "_confirm_close", return_value=QMessageBox.StandardButton.Discard):
+                 patch.object(ImportWindow, "_confirm_close", return_value=QMessageBox.StandardButton.Discard), \
+                 patch.object(AssignmentsWindow, "_confirm_close", return_value=QMessageBox.StandardButton.Discard):
                 window.close()
             if hasattr(window, "_image_pipeline"):
                 self.wait(lambda: window._image_pipeline.is_closed)
@@ -1104,6 +1105,384 @@ class StageTests(unittest.TestCase):
         children = load_children_data(self.list_file, self.assignment)
         self.assertTrue(children)
 
+    def virtual_window(self):
+        self.image(self.dest / "IMG_901256.jpg")
+        self.image(self.dest / "PH_IMG_901270.jpg")
+        plan = self.open_window(AssignmentsWindow)
+        plan.view_tabs.setCurrentIndex(1)
+        plan.student_location_table.restore_selection(("A7K3-S001", "group_photo_01", "901270"))
+        plan._on_personal_selection()
+        return plan
+
+    def test_personal_preview_header_follows_student_and_virtual_placement(self):
+        self.image(self.analysis / "JPG/IMG_901270.jpeg")
+        window = self.virtual_window()
+        table = window.student_location_table
+        header = window.placement
+        self.app.processEvents()
+        self.assertTrue(header.isVisible())
+        self.assertLess(header.geometry().bottom(), window.preview.geometry().top())
+        self.assertEqual(header.student_name.text(), "Иванова Анна")
+        self.assertEqual(header.student_name.toolTip(), "Иванова Анна")
+        self.assertEqual(header.filename.text(), "IMG_901270.jpeg")
+        choose = "Двойной щелчок — выбрать виртуальный кластер"
+        restore = "Двойной щелчок — вернуть в исходный кластер"
+        self.assertEqual(header.virtual.value.accessibleName(), "Не назначен")
+        self.assertEqual(header.virtual.toolTip(), choose)
+        self.assertEqual(header.real.toolTip(), choose)
+
+        window._move_current("spread_01")
+        self.assertEqual(header.real.value.accessibleName(), "group_photo_01")
+        self.assertEqual(header.virtual.value.accessibleName(), "virt_spread_01")
+        self.assertEqual(header.real.toolTip(), choose)
+        self.assertEqual(header.virtual.toolTip(), restore)
+        for card in (header.real, header.virtual):
+            self.assertFalse(card.caption.toolTip())
+            self.assertFalse(card.value.toolTip())
+        table.setCurrentCell(1, 1)
+        self.assertEqual(table.selected_number(), "901270")
+        self.assertEqual(header.student_name.text(), "Петров Иван")
+        self.assertEqual(header.virtual.toolTip(), choose)
+        table.setCurrentCell(0, table.columnCount() - 1)
+        self.assertEqual(header.virtual.toolTip(), restore)
+        window._move_current(None)
+        self.assertEqual(header.virtual.toolTip(), choose)
+        table.setCurrentCell(0, 0)
+        self.assertFalse(header.cards.isVisible())
+        self.assertTrue(header.message.isVisible())
+        window.view_tabs.setCurrentIndex(0)
+        self.assertFalse(header.isVisible())
+
+    def test_cluster_card_hover_covers_labels_and_resets_on_leave(self):
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QEnterEvent
+
+        window = self.virtual_window()
+        header = window.placement
+        self.app.processEvents()
+
+        def background(card):
+            return card.grab().toImage().pixelColor(4, 10)
+
+        for card in (header.real, header.virtual):
+            # Send enter/leave directly so other offscreen windows cannot grab the cursor.
+            self.app.sendEvent(card, QEvent(QEvent.Type.Leave))
+            normal = background(card)
+            for label in (card.caption, card.value):
+                point = label.rect().center()
+                self.assertIs(header.childAt(label.mapTo(header, point)), card)
+                self.app.sendEvent(card, QEnterEvent(
+                    QPointF(label.mapTo(card, point)), QPointF(label.mapTo(window, point)),
+                    QPointF(label.mapToGlobal(point)),
+                ))
+                self.assertNotEqual(background(card), normal)
+                self.app.sendEvent(card, QEvent(QEvent.Type.Leave))
+                self.assertEqual(background(card), normal)
+
+    def test_cluster_card_double_click_uses_personal_preview_actions(self):
+        from photo_selection2._common.virtual_editor import LocationDialog
+
+        window = self.virtual_window()
+        header = window.placement
+        table = window.student_location_table
+        left = Qt.MouseButton.LeftButton
+        initial = table.selection_key()
+        self.app.processEvents()
+        with patch.object(LocationDialog, "exec", return_value=0) as dialog:
+            QTest.mouseClick(header.virtual.caption, left)
+            QTest.mouseDClick(header.virtual.value, Qt.MouseButton.RightButton)
+            window._set_busy(True)
+            QTest.mouseDClick(header.real, left)
+            QTest.mouseDClick(header.virtual, left)
+            window._set_busy(False)
+            dialog.assert_not_called()
+            QTest.mouseDClick(header.real.caption, left)
+            dialog.assert_called_once()
+        self.assertEqual(table.selection_key(), initial)
+        self.assertFalse(window.manual_dirty)
+
+        def choose(widget, name):
+            def accept():
+                dialog = self.app.activeModalWidget()
+                dialog.combo.setEditText(name)
+                dialog.accept()
+            QTimer.singleShot(20, accept)
+            QTest.mouseDClick(widget, left)
+            self.assertEqual(table.selection_key(), ("A7K3-S001", name, "901270"))
+
+        choose(header.virtual.value, "virt_spread_01")
+        choose(header.real, "virt_spread_02")
+        with patch.object(LocationDialog, "exec", return_value=0) as dialog:
+            QTest.mouseDClick(header.virtual.caption, left)
+            dialog.assert_not_called()
+        self.assertEqual(table.selection_key(), initial)
+        self.assertFalse(window.state.build_result.virtual.moves)
+        self.assertFalse(self.assignment.exists())
+
+    def test_virtual_personal_move_refresh_reopen_and_return(self):
+        from PySide6.QtWidgets import QFileDialog
+
+        window = self.virtual_window()
+        table = window.student_location_table
+        original = snapshot(self.dest), snapshot(self.analysis)
+        def choose():
+            dialog = self.app.activeModalWidget()
+            dialog.accept()
+        QTimer.singleShot(20, choose)
+        self.click(window, "Переместить")
+        self.assertEqual(table.selection_key(), ("A7K3-S001", "virt_spread_01", "901270"))
+        self.assertTrue(window.manual_dirty)
+        self.assertTrue(window.return_button.isEnabled())
+        self.assertIn("virt_spread_01", window._student_location_html())
+        output = self.root / "virtual.csv"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(output), "")):
+            window._save_student_location_csv()
+        with output.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream, delimiter=";"))
+        self.assertIn("901270", rows[0]["@virt_spread_01"])
+        self.assertEqual(rows[0]["@group_photo_01"], "")
+        self.assertIn("901270", rows[1]["@group_photo_01"])
+        self.assertEqual(rows[1]["@virt_spread_01"], "")
+        window.photo_table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+        self.click(window, "Обновить список")
+        self.assertEqual(window.photo_table.sortColumn(), 1)
+        self.assertEqual(window.photo_table.header().sortIndicatorOrder(), Qt.SortOrder.DescendingOrder)
+        self.assertTrue(window.manual_dirty)
+        self.assertEqual(original, (snapshot(self.dest), snapshot(self.analysis)))
+        self.click(window, "Создать план вёрстки")
+        saved = self.assignment.read_bytes()
+        entries = json.loads(saved)["assignments"]
+        self.assertEqual(entries["A7K3-S001"], {"portrait": ["901256"], "virt_spread_01": ["901270"]})
+        self.assertEqual(entries["A7K3-S002"], {"group_photo_01": ["901270"]})
+        self.assertFalse(window.manual_dirty)
+        reopened = self.open_window(AssignmentsWindow)
+        reopened.view_tabs.setCurrentIndex(1)
+        reopened.student_location_table.restore_selection(table.selection_key())
+        reopened._on_personal_selection()
+        reopened._move_current("friends")
+        reopened._edit_column("virt_friends", "virt_new")
+        self.assertEqual(reopened.student_location_table.selection_key()[1], "virt_new")
+        self.click(reopened, "Вернуть в исходный")
+        self.assertEqual(reopened.student_location_table.selection_key()[1], "group_photo_01")
+        reopened._edit_column("virt_new", None)
+        self.click(reopened, "Создать план вёрстки")
+        self.assertEqual(self.assignment.with_suffix(".json.bak").read_bytes(), saved)
+        self.assertEqual(json.loads(self.assignment.read_bytes())["virtual_locations"], ["virt_spread_01"])
+        self.assertEqual(snapshot(self.dest), original[0])
+        for name, digest in original[1].items():
+            self.assertEqual(hashlib.sha256((self.analysis / name).read_bytes()).hexdigest(), digest)
+
+    def test_virtual_order_names_and_real_return_after_reanalysis(self):
+        window = self.virtual_window()
+        window._move_current("spread_01")
+        window.student_location_table.restore_selection(("A7K3-S001", "portrait", "901256"))
+        window._move_current("virt_spread_01")
+        draft = window.state.build_result.virtual
+        self.assertEqual(draft.next_name([]), "virt_spread_02")
+        for invalid in ("virt_", "x/y", "x.", "SPREAD_01", "friends"):
+            with self.assertRaises(ValueError):
+                draft.check_name(invalid, ["virt_FRIENDS"])
+        self.click(window, "Создать план вёрстки")
+        self.info["IMG_901270.jpg"]["location_name"] = "garden"
+        write_json(self.analysis / "info_faces.json", self.info)
+        reopened = self.open_window(AssignmentsWindow)
+        self.assertEqual(reopened.state.build_result.grouped_numbers()["A7K3-S001"]["virt_spread_01"],
+                         ["901270", "901256"])
+        reopened._edit_column("virt_spread_01", None)
+        self.assertEqual(reopened.state.build_result.grouped_numbers()["A7K3-S001"]["garden"], ["901270"])
+
+    def test_virtual_save_conflict_cancel_and_discard(self):
+        first = self.virtual_window()
+        second = self.open_window(AssignmentsWindow)
+        first._move_current("only_first")
+        self.click(second, "Создать план вёрстки")
+        before = self.assignment.read_bytes()
+        self.click(first, "Создать план вёрстки")
+        self.assertTrue(first.manual_dirty)
+        self.assertIn("другим окном", self.messages[-1])
+        with patch.object(first, "_confirm_close", return_value=QMessageBox.StandardButton.Cancel):
+            self.assertFalse(first.close())
+        with patch.object(first, "_confirm_close", return_value=QMessageBox.StandardButton.Discard):
+            first.close()
+        self.assertEqual(self.assignment.read_bytes(), before)
+        self.assertNotIn("virt_only_first", self.validation_logs.call_args.args[0])
+
+    def test_virtual_external_invalid_encoding_preserves_draft_and_file(self):
+        window = self.virtual_window()
+        self.click(window, "Создать план вёрстки")
+        self.assignment.write_bytes(b"\xff\xfe")
+        window._move_current("friends")
+        self.assertEqual(window.student_location_table.selection_key()[1], "virt_friends")
+        self.click(window, "Создать план вёрстки")
+        self.assertIn("другим окном", self.messages[-1])
+        self.assertTrue(window.manual_dirty)
+        self.assertEqual(self.assignment.read_bytes(), b"\xff\xfe")
+        self.assertFalse(self.assignment.with_suffix(".json.bak").exists())
+
+    def test_virtual_stale_requires_confirmation_and_backup(self):
+        window = self.virtual_window()
+        window._move_current("additional")
+        self.click(window, "Создать план вёрстки")
+        before = self.assignment.read_bytes()
+        self.info["IMG_901270.jpg"]["faces"].pop(0)
+        write_json(self.analysis / "info_faces.json", self.info)
+        with patch.object(window, "_confirm_action", return_value=False) as ask:
+            self.click(window, "Создать план вёрстки")
+            self.assertIn("901270", ask.call_args.args[0])
+        self.assertEqual(self.assignment.read_bytes(), before)
+        with patch.object(window, "_confirm_action", return_value=True):
+            self.click(window, "Создать план вёрстки")
+        self.assertFalse(window.state.build_result.virtual.moves)
+        self.assertEqual(self.assignment.with_suffix(".json.bak").read_bytes(), before)
+
+    def test_virtual_context_and_save_on_close(self):
+        self.image(self.analysis / "JPG/IMG_901270.jpg")
+        window = self.virtual_window()
+        window._move_current("friends")
+        values = {"SCHOOL": {"portrait": "cover.jpg"}, "STREET": {"park": ""}}
+        context = self.log_context
+        context.get_structured.side_effect = lambda key, default=None: values.get(key.split(".")[-1], default)
+        context.set_structured.side_effect = lambda key, data, **kw: values.update({key.split(".")[-1]: data})
+        with patch.object(window_base, "IS_MANAGED_RUN", True):
+            self.click(window, "Создать план вёрстки")
+            self.assertEqual(values["SCHOOL"], {"portrait": "cover.jpg", "virt_friends": "IMG_901270.jpg"})
+            window._edit_column("virt_friends", "new")
+            with patch.object(window, "_confirm_close", return_value=QMessageBox.StandardButton.Save):
+                window.close()
+                self.wait(lambda: window._worker is None and not window.isVisible())
+        self.assertEqual(values["SCHOOL"], {"portrait": "cover.jpg", "virt_new": "IMG_901270.jpg"})
+        self.assertEqual(values["STREET"], {"park": ""})
+        self.assertEqual(json.loads(self.assignment.read_bytes())["virtual_locations"], ["virt_new"])
+
+    def test_virtual_catalog_cover_updates_on_resave_and_removal(self):
+        window = self.virtual_window()
+        window._move_current("spread_01")
+        window.student_location_table.restore_selection(("A7K3-S001", "portrait", "901256"))
+        window._move_current("virt_spread_01")
+        self.click(window, "Создать план вёрстки")
+        original = self.assignment.read_bytes()
+        sources = {"SCHOOL": {"virt_spread_01": "", "virt_other": "keep.jpg"}}
+        self.log_context.get_structured.side_effect = lambda key, default=None: sources["SCHOOL"].copy()
+        self.log_context.set_structured.side_effect = lambda key, data, **kw: sources.update(SCHOOL=data)
+        self.image(self.analysis / "JPG/0/IMG_901256.jpg")
+        self.image(self.analysis / "JPG/IMG_901270.jpg")
+        with patch.object(window_base, "IS_MANAGED_RUN", True):
+            self.click(window, "Создать план вёрстки")
+            self.assertEqual(sources["SCHOOL"]["virt_spread_01"], "IMG_901270.jpg")
+            self.image(self.analysis / "JPG/img_901256.JPEG")
+            self.click(window, "Создать план вёрстки")
+            self.assertEqual(sources["SCHOOL"]["virt_spread_01"], "img_901256.JPEG")
+            self.assertEqual(self.assignment.read_bytes(), original)
+            # Windows keeps the test JPEG locked until the preview worker finishes.
+            window.preview.show_message("")
+            self.wait(lambda: window._image_pipeline.loader.is_idle)
+            (self.analysis / "JPG/img_901256.JPEG").unlink()
+            self.click(window, "Создать план вёрстки")
+            self.assertEqual(sources["SCHOOL"]["virt_spread_01"], "IMG_901270.jpg")
+            window._edit_column("virt_spread_01", None)
+            self.click(window, "Создать план вёрстки")
+            self.assertEqual(sources["SCHOOL"], {"virt_other": "keep.jpg"})
+
+    def test_virtual_context_retry_after_failed_sync_on_close(self):
+        window = self.virtual_window()
+        window._move_current("friends")
+        context = self.log_context
+        sources = {"portrait": "cover.jpg"}
+        context.get_structured.side_effect = lambda key, default=None: sources.copy()
+        with patch.object(window_base, "IS_MANAGED_RUN", True):
+            context.set_structured.side_effect = OSError("test failure")
+            with patch.object(window, "_confirm_close", return_value=QMessageBox.StandardButton.Save):
+                window.close()
+                self.wait(lambda: window._worker is None)
+            self.assertTrue(window.isVisible())
+            self.assertIn("test failure", window._context_notice)
+            self.assertEqual(json.loads(self.assignment.read_bytes())["virtual_locations"], ["virt_friends"])
+            context.set_structured.side_effect = lambda key, data, **kw: sources.update(data)
+            self.click(window, "Создать план вёрстки")
+            self.assertIn("синхронизированы", window._context_notice)
+            self.assertEqual(sources, {"portrait": "cover.jpg", "virt_friends": ""})
+
+    def test_virtual_invalid_plan_never_overwrites_and_refresh_recovers(self):
+        self.image(self.dest / "IMG_901256.jpg")
+        self.assignment.write_bytes(b"{invalid")
+        window = AssignmentsWindow(self.config())
+        self.windows.append(window)
+        window.show()
+        self.wait(lambda: bool(self.messages) and window._worker is None)
+        self.assertFalse(window.publish_button.isEnabled())
+        self.assertEqual(self.assignment.read_bytes(), b"{invalid")
+        write_json(self.assignment, {"schema_version": 2, "list_id": "OTHER", "assignments": {}})
+        self.click(window, "Обновить список")
+        self.assertFalse(window.publish_button.isEnabled())
+        write_json(self.assignment, {"schema_version": 2, "list_id": "A7K3",
+                                     "virtual_locations": ["virt_friends"],
+                                     "assignments": {" A7K3-S001": {"virt_friends": ["901256"]}}})
+        self.click(window, "Обновить список")
+        self.assertFalse(window.publish_button.isEnabled())
+        self.assertIn("student_id", self.messages[-1])
+        write_json(self.assignment, {"schema_version": 2, "list_id": "A7K3", "virtual_locations": [],
+                                     "assignments": {"A7K3-S001": {"portrait": ["901256"]}}})
+        self.click(window, "Обновить список")
+        self.assertTrue(window._album_readiness(window.state.build_result)["ready"])
+        self.assertTrue(window.publish_button.isEnabled())
+
+    def test_virtual_real_name_conflict_blocks_save_until_renamed(self):
+        window = self.virtual_window()
+        window._move_current("friends")
+        self.click(window, "Создать план вёрстки")
+        saved = self.assignment.read_bytes()
+        self.info["IMG_901256.jpg"]["location_name"] = "virt_Friends"
+        write_json(self.analysis / "info_faces.json", self.info)
+        self.click(window, "Создать план вёрстки")
+        self.assertEqual(self.assignment.read_bytes(), saved)
+        self.assertFalse(window.move_button.isEnabled())
+        table = window.student_location_table
+        self.assertEqual(table.item(0, table.columnCount() - 1).text().splitlines(), ["901256", "901270"])
+        window._edit_column("virt_friends", "spread_01")
+        self.click(window, "Создать план вёрстки")
+        assignments = json.loads(self.assignment.read_bytes())["assignments"]
+        self.assertEqual(assignments["A7K3-S001"], {"virt_Friends": ["901256"], "virt_spread_01": ["901270"]})
+
+    def test_virtual_failed_backup_keeps_editor_and_draft(self):
+        window = self.virtual_window()
+        self.click(window, "Создать план вёрстки")
+        saved = self.assignment.read_bytes()
+        window._move_current("friends")
+        with patch.object(workers, "backup_plan", side_effect=OSError("Нет доступа")), \
+             patch.object(window, "_confirm_close", return_value=QMessageBox.StandardButton.Save):
+            window.close()
+            self.wait(lambda: window._worker is None)
+        self.assertTrue(window.isVisible())
+        self.assertTrue(window.manual_dirty)
+        self.assertEqual(self.assignment.read_bytes(), saved)
+        self.assertTrue(window.move_button.isEnabled())
+        self.assertIn("Нет доступа", self.messages[-1])
+
+    def test_virtual_progress_appears_only_for_slow_operation_and_recovers(self):
+        window = self.virtual_window()
+        self.assertTrue(window.progress_bar.isHidden())
+        release = threading.Event()
+        def slow_build(worker):
+            worker.stageChanged.emit("Долгая операция")
+            worker.progressChanged.emit(5, 10)
+            release.wait(5)
+            raise OSError("Сбой проверки")
+        with patch.object(workers.PhotoSelectionOperationWorker, "_build", slow_build):
+            window.refresh_async()
+            try:
+                self.assertFalse(window.progress_bar.isVisible())
+                self.wait(lambda: window.progress_bar.isVisible())
+                self.assertFalse(window.move_button.isEnabled())
+                self.assertEqual(window.progress_bar.value(), 5)
+                self.assertEqual(window.progress_bar.maximum(), 10)
+                self.assertEqual(window.progress_label.text(), "Долгая операция")
+            finally:
+                release.set()
+            self.wait(lambda: window._worker is None)
+        self.assertTrue(window.progress_bar.isHidden())
+        self.assertTrue(window.progress_label.isHidden())
+        self.assertTrue(window.move_button.isEnabled())
+
     def test_assignment_gui_refresh_and_publication_never_move_flat_photos(self):
         photo = self.dest / "IMG_901256.jpg"
         self.image(photo)
@@ -1268,6 +1647,28 @@ class StageTests(unittest.TestCase):
         self.assertEqual(table.selection_key(), key)
         self.assertEqual([table.columnWidth(column) for column in range(1, table.columnCount())], location_widths)
         self.assertEqual(window.preview.image_path, self.analysis / "JPG/IMG_901257.jpg")
+
+    def test_personal_matrix_keeps_full_names_when_locations_overflow(self):
+        table = StudentLocationTable()
+        self.windows.append(table)
+        names = ["Антонов Алексей", "Александрова-Красноярская Анастасия"]
+        rows = [(str(i), name, {}) for i, name in enumerate(names)]
+        locations = [f"group_photo_{i:02}" for i in range(1, 9)]
+        table.resize(640, 320)
+        table.populate(locations, rows)
+        table.show()
+        self.wait(lambda: table.horizontalScrollBar().isVisible())
+        required = max(table.horizontalHeader().sectionSizeHint(0), table.sizeHintForColumn(0))
+        self.assertGreaterEqual(table.columnWidth(0), required)
+
+        table.populate([*locations, "virt_spread_01"], rows)
+        self.app.processEvents()
+        self.assertGreaterEqual(table.columnWidth(0), required)
+        table.resize(table.horizontalHeader().length() + 200, 320)
+        self.wait(lambda: table.columnWidth(0) > required and not table.horizontalScrollBar().isVisible())
+        table.resize(640, 320)
+        self.wait(lambda: table.horizontalScrollBar().isVisible() and table.columnWidth(0) == required)
+        self.assertGreaterEqual(table.columnWidth(0), table.fontMetrics().horizontalAdvance(names[1]))
 
     def test_personal_matrix_context_menu_keeps_all_physical_variants(self):
         window = self.personal_matrix()

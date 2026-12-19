@@ -117,10 +117,35 @@ class StudentLocationTable(QTableWidget):
         self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.horizontalHeader().setResizeContentsPrecision(-1)
         self.setItemDelegate(PhotoCellDelegate(self))
+        self._name_fit_timer = QTimer(self)
+        self._name_fit_timer.setSingleShot(True)
+        self._name_fit_timer.timeout.connect(self._fit_name_column)
+        self.horizontalHeader().sectionResized.connect(self._schedule_name_fit)
         self.currentCellChanged.connect(self._cell_changed)
         self.horizontalHeader().sortIndicatorChanged.connect(
             lambda *_: QTimer.singleShot(0, self.resizeRowsToContents)
         )
+
+    def _schedule_name_fit(self, column, _old_size, _new_size):
+        # Wait for Qt to finish sizing all location headers, including virtual icons.
+        if column > 0:
+            self._name_fit_timer.start(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._name_fit_timer.start(0)
+
+    def _fit_name_column(self):
+        """Stretch only when there is enough space for every student's full name."""
+        if not self.columnCount():
+            return
+        header = self.horizontalHeader()
+        available = self.viewport().width() - (header.length() - header.sectionSize(0))
+        required = max(header.sectionSizeHint(0), self.sizeHintForColumn(0))
+        mode = (QHeaderView.ResizeMode.Stretch if available >= required
+                else QHeaderView.ResizeMode.ResizeToContents)
+        if header.sectionResizeMode(0) != mode:
+            header.setSectionResizeMode(0, mode)
 
     def entries(self, item=None):
         item = self.currentItem() if item is None else item
@@ -174,6 +199,7 @@ class StudentLocationTable(QTableWidget):
         return item.data(ITEM_STUDENT_ROLE), item.data(ITEM_LOCATION_ROLE), self.selected_number()
 
     def restore_selection(self, key):
+        """Reselect a student's photo after the table is rebuilt or sorted."""
         """Restore semantic selection after refreshing or sorting the matrix."""
         if key is None:
             return
@@ -193,8 +219,8 @@ class StudentLocationTable(QTableWidget):
                     self.viewport().update()
                     return
 
-    def populate(self, locations, rows):
-        """Fit location columns to all contents and give the remaining width to names."""
+    def populate(self, locations, rows, progress=None):
+        """Fit the names and location columns to the current roster and assignments."""
         section = self.horizontalHeader().sortIndicatorSection()
         sort_name = self.horizontalHeaderItem(section).text() if 0 <= section < self.columnCount() else "ФИО ученика"
         order = self.horizontalHeader().sortIndicatorOrder() if self.columnCount() else Qt.SortOrder.AscendingOrder
@@ -208,6 +234,8 @@ class StudentLocationTable(QTableWidget):
             self.setHorizontalHeaderLabels(headers)
             self.setRowCount(len(rows))
             for row, (student_id, name, by_location) in enumerate(rows):
+                if progress:
+                    progress(row + 1, len(rows))
                 name_item = QTableWidgetItem(name)
                 name_item.setData(ITEM_STUDENT_ROLE, student_id)
                 count = sum(bool(entries) for entries in by_location.values())
@@ -222,18 +250,18 @@ class StudentLocationTable(QTableWidget):
                     item.setToolTip("\n\n".join(entry.tooltip for entry in entries)
                                     or f"{name}\n{location}\nВыбор отсутствует")
                     self.setItem(row, column, item)
-            self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
             for column in range(1, len(headers)):
                 self.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
             self._active_number = ""
             self.setSortingEnabled(True)
             self.sortItems(headers.index(sort_name) if sort_name in headers else 0, order)
+            self._fit_name_column()
             self.resizeRowsToContents()
         finally:
             self.setUpdatesEnabled(True)
             self.blockSignals(blocked)
 
-    def populate_records(self, locations, students, record_index, file_entries):
+    def populate_records(self, locations, students, record_index, file_entries, progress=None):
         """Adapt the existing assignment/file indexes without recalculating selection."""
         rows = []
         for student in sorted(students, key=lambda value: value.display_name.casefold()):
@@ -265,4 +293,4 @@ class StudentLocationTable(QTableWidget):
                     entries.append(PhotoLine(record.number, tuple(icon_names), paths, tooltip))
                 by_location[location] = entries
             rows.append((student.student_id, student.display_name, by_location))
-        self.populate(locations, rows)
+        self.populate(locations, rows, progress)

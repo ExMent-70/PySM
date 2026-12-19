@@ -14,6 +14,7 @@ from .assignment_core import (
     has_layout_ready_destination_file,
     index_records_by_student_location,
 )
+from .virtual_locations import VirtualLocations
 from pysm_lib.pysm_icons import icons as pysm_icons
 from pysm_lib.pysm_report_api import DashboardBuilder, ResourceNode
 
@@ -112,6 +113,7 @@ class ReportMixin:
             f"<b>Всего файлов JPG/JPEG/PSD в целевой папке:</b> {total_text}<br>"
             f"<b>Дополнительных файлов без назначения:</b> {extra_text}</p>"
         )
+        self._add_virtual_summary(builder, result, include_user_message)
         if self.state.copy_summary is not None:
             builder.parts.append(
                 f"<p style='color:{builder.theme.text_main}; font-family: sans-serif;'>"
@@ -149,11 +151,58 @@ class ReportMixin:
         builder.parts.append(self._issues_html(result))
         return builder.get_html()
 
+    def _add_virtual_summary(self, builder, result, editing):
+        """Count personal placements separately from physical files."""
+        virtual = result.virtual
+        if not editing:
+            if self._discarded:
+                builder.parts.append("<p>Несохранённые переносы отменены.</p>")
+            if self._context_notice:
+                builder.parts.append(f"<p>{escape(self._context_notice)}</p>")
+        if editing and self.manual_dirty:
+            builder.parts.append("<p><b>Есть несохранённые изменения плана.</b></p>")
+        if not virtual.names:
+            return
+        builder.add_header_boxed("ВИРТУАЛЬНЫЕ КЛАСТЕРЫ")
+        obsolete = virtual.stale(result.assignments)
+        stale = {(sid, number) for sid, number, _ in obsolete}
+        groups = {name: [] for name in virtual.names}
+        for key, name in virtual.moves.items():
+            if key not in stale:
+                groups[name].append(key[0])
+        students = {sid for group in groups.values() for sid in group}
+        builder.parts.append(
+            f"<p>Кластеров: {len(groups)} · Учеников: {len(students)} · "
+            f"Переносов: {len(virtual.moves) - len(stale)}</p>"
+        )
+        for name, ids in groups.items():
+            builder.parts.append(
+                f"<b>{escape(name)}</b> · учеников: {len(set(ids))}, кадров: {len(ids)}<br>"
+            )
+        conflicts = virtual.conflicts(result.real_names)
+        if conflicts:
+            builder.parts.append(f"<p>Совпадение с реальными локациями: {escape(', '.join(conflicts))}. "
+                                 "Переименуйте виртуальные столбцы.</p>")
+        if obsolete:
+            details = escape(self._obsolete_text(obsolete)).replace("\n", "<br>")
+            builder.parts.append(f"<p>Неактуальных переносов: {len(stale)}<br>{details}</p>")
+
     def _completion_log_html(self) -> str:
         """Render the final PySM console report without the launch instruction."""
         result = self.state.build_result
-        if result is not None:
+        if result is not None and self._assignment_file_matches_result(result):
             return self._completion_report_html(result, include_user_message=False)
+        if result is not None:
+            status = "Сохранённого плана нет."
+            if self.assignment_path.is_file():
+                status = "Сохранённый план требует проверки."
+                try:
+                    saved = VirtualLocations.read(self.assignment_path, result.list_id)
+                    status += f" Сохранено кластеров: {len(saved.names)}, переносов: {len(saved.moves)}."
+                except (OSError, ValueError) as error:
+                    status += " " + str(error)
+            return (f"<p>Статус: НЕ ГОТОВО К ВЕРСТКЕ</p><p>{escape(status)}</p>"
+                    f"<p>{escape(self._context_notice)}</p>")
         builder = DashboardBuilder(icon_size=22)
         builder.add_list_zebra([
             ResourceNode(
@@ -184,7 +233,7 @@ class ReportMixin:
         assignment_exists = self.assignment_path.is_file()
         assignment_current = self._assignment_file_matches_result(result)
         checks = [
-            (not errors, "Блокирующих ошибок нет"),
+            (not errors and not result.virtual.conflicts(result.real_names), "Блокирующих ошибок нет"),
             (result.destination_inventory is not None and not any(
                 i.severity == "error" for i in result.destination_inventory.issues
             ), "Целевые файлы проверены"),
@@ -209,8 +258,11 @@ class ReportMixin:
             return False
         try:
             payload = json.loads(self.assignment_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
+            # A plan replaced while the window is open may no longer be UTF-8.
             return False
+        if isinstance(payload, dict) and payload.get("virtual_locations") == []:
+            payload.pop("virtual_locations")
         return payload == result.assignment_payload()
 
     @staticmethod
@@ -357,8 +409,17 @@ class ReportMixin:
         files_html = f"<ul>{''.join(files)}</ul>" if files else "<p>Файлы не найдены.</p>"
         heading_html = f"<h4>{escape(heading)}</h4>" if heading else ""
         people_html = ""
+        virtual_rows = []
+        result = self.state.build_result
+        for student in sorted(record.assigned_student_ids):
+            target = result.virtual.moves.get((student, record.number))
+            if target:
+                person = self.roster.by_id.get(student)
+                virtual_rows.append(f"{escape(person.display_name if person else student)} → {escape(target)}")
+        if virtual_rows:
+            people_html = "<h4>Персональные переносы</h4>" + "<br>".join(virtual_rows)
         if include_people:
-            people_html = (
+            people_html += (
                 "<h4>Все распознанные люди</h4>"
                 f"{recognized}"
                 "<h4>Все назначения</h4>"

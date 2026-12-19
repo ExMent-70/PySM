@@ -11,6 +11,8 @@ import re
 import tempfile
 from typing import Any, Iterable, TYPE_CHECKING, Callable
 
+from .virtual_locations import VirtualLocations
+
 if TYPE_CHECKING:
     from .destination_inventory import DestinationInventory
 
@@ -87,6 +89,34 @@ class BuildResult:
     assignments: dict[str, list[str]]
     issues: list[Issue]
     destination_inventory: DestinationInventory | None = None
+    virtual: VirtualLocations = field(default_factory=VirtualLocations)
+
+    @property
+    def real_names(self):
+        return {record.location for record in self.records.values()}
+
+    def location_for(self, student_id, number):
+        """Resolve a personal placement without changing the shared photo record."""
+        return self.virtual.moves.get((student_id, number), self.records[number].location)
+
+    def grouped_numbers(self):
+        """Keep client order in real locations and manual order in virtual ones."""
+        grouped = {}
+        # Keep all photos visible in the shared column while a naming conflict
+        # is being resolved. Publication is blocked until the virtual column is renamed.
+        canonical = {name.casefold(): name for name in self.virtual.names}
+        for record in self.records.values():
+            canonical.setdefault(record.location.casefold(), record.location)
+        for student, numbers in self.assignments.items():
+            columns = grouped.setdefault(student, {})
+            for number in numbers:
+                if (student, number) not in self.virtual.moves:
+                    name = self.records[number].location
+                    columns.setdefault(canonical[name.casefold()], []).append(number)
+        for (student, number), name in self.virtual.moves.items():
+            if number in self.assignments.get(student, ()):
+                grouped[student].setdefault(name, []).append(number)
+        return grouped
 
     @property
     def has_errors(self) -> bool:
@@ -94,25 +124,14 @@ class BuildResult:
 
     def assignment_payload(self) -> dict[str, Any]:
         """Group ordered assignments by logical location without storing paths."""
-        locations = {}
-        for record in self.records.values():
-            locations.setdefault(record.location.casefold(), record.location)
-        grouped: dict[str, dict[str, list[str]]] = {}
-        for student_id, numbers in self.assignments.items():
-            by_location: dict[str, list[str]] = {}
-            for number in numbers:
-                record = self.records[number]
-                location = locations[record.location.casefold()]
-                values = by_location.setdefault(location, [])
-                if number not in values:
-                    values.append(number)
-            if by_location:
-                grouped[student_id] = by_location
-        return {
+        payload = {
             "schema_version": ASSIGNMENTS_SCHEMA_VERSION,
             "list_id": self.list_id,
-            "assignments": grouped,
+            "assignments": self.grouped_numbers(),
         }
+        if self.virtual.names:
+            payload["virtual_locations"] = list(self.virtual.names)
+        return payload
 
 
 def extract_photo_numbers(value: str) -> list[str]:
@@ -431,15 +450,19 @@ def build_assignments(
     source_dir: Path,
     dest_dir: Path,
     exclude_dirs: Iterable[str] = (),
+    stage: Callable[[str], None] = lambda _: None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> BuildResult:
     """Combine client and PH_ choices with logical locations and flat ready files."""
     from .destination_inventory import scan_destination
 
+    stage("Сканирование целевой папки…")
     destination_inventory = scan_destination(
         dest_dir, analysis_dir / "info_faces.json", exclude_dirs,
     )
     issues: list[Issue] = []
     list_id, roster_ids = load_roster(student_list_file)
+    stage("Загрузка результатов анализа фотографий…")
     records = _build_records(
         _load_object(analysis_dir / "info_faces.json", "info_faces.json"), issues
     )
@@ -461,8 +484,10 @@ def build_assignments(
             roster_ids,
             issues,
         )
+    stage("Обработка выбора клиентов…")
     selection = _load_object(analysis_dir / "photo_selection.json", "photo_selection.json")
     _merge_selection(selection, list_id, roster_ids, records, issues)
+    stage("Сканирование исходной папки…")
     _scan_files(source_dir, records, issues, destination=False, exclude_dirs=exclude_dirs)
     _scan_files(
         dest_dir, records, issues, destination=True, exclude_dirs=exclude_dirs,
@@ -498,6 +523,7 @@ def build_assignments(
                 record.number,
             ))
 
+    stage("Формирование персональных назначений…")
     assignments: dict[str, list[str]] = {}
     selected_order: dict[str, list[str]] = {}
     for student_id, item in selection.get("students", {}).items():
@@ -507,14 +533,17 @@ def build_assignments(
                 for number in item.get("selected_numbers", [])
                 if str(number) in records
             ]
-    for student_id in sorted(roster_ids):
+    ordered_records = sorted(records.items())
+    for index, student_id in enumerate(sorted(roster_ids), 1):
         numbers = list(dict.fromkeys(selected_order.get(student_id, [])))
         numbers.extend(
-            number for number, record in sorted(records.items())
+            number for number, record in ordered_records
             if student_id in record.assigned_student_ids and number not in numbers
         )
         if numbers:
             assignments[student_id] = numbers
+        if progress and (index == len(roster_ids) or index % max(1, len(roster_ids) // 100) == 0):
+            progress(index, len(roster_ids))
     return BuildResult(list_id, records, assignments, issues, destination_inventory)
 
 
@@ -523,13 +552,11 @@ def index_records_by_student_location(
 ) -> dict[tuple[str, str], list[PhotoRecord]]:
     """Index assigned records in one pass for GUI and export consumers."""
 
-    index: dict[tuple[str, str], list[PhotoRecord]] = {}
-    for record in result.records.values():
-        for student_id in record.assigned_student_ids:
-            index.setdefault((student_id, record.location), []).append(record)
-    for records in index.values():
-        records.sort(key=lambda record: record.number)
-    return index
+    return {
+        (student, location): [result.records[number] for number in numbers]
+        for student, columns in result.grouped_numbers().items()
+        for location, numbers in columns.items()
+    }
 
 
 def save_assignments(
@@ -538,6 +565,8 @@ def save_assignments(
     """Publish atomically only while the audited inputs and destination remain current."""
     from .destination_inventory import assert_inventory_current
 
+    if result.virtual.conflicts(result.real_names) or result.virtual.stale(result.assignments):
+        raise ValueError("Проверьте конфликты и неактуальные виртуальные назначения.")
     publish_errors = publishability_issues(result)
     if result.has_errors:
         raise ValueError(

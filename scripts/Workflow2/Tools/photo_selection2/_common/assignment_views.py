@@ -48,6 +48,7 @@ class AssignmentViewsMixin:
             for record in result.records.values()
             if record.assigned_student_ids or record.photographer_selected
         }
+        self._matrix_files = file_entries
         self._render_photo_table(result, file_entries)
         self._render_student_location_table(result, file_entries)
         self._render_assignment_summary()
@@ -65,7 +66,8 @@ class AssignmentViewsMixin:
         self.photo_table.setSortingEnabled(False)
         try:
             self.photo_table.clear()
-            for record in sorted(visible, key=lambda item: item.number):
+            for index, record in enumerate(sorted(visible, key=lambda item: item.number), 1):
+                self._table_progress(index, len(visible))
                 files = file_entries.get(record.number, [])
                 compact_students = (
                     len(record.recognized_student_ids) > 1
@@ -107,26 +109,27 @@ class AssignmentViewsMixin:
                     self._set_file_icon(child, relative)
         finally:
             self.photo_table.setSortingEnabled(True)
-            self.photo_table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
             self.photo_table.collapseAll()
             self.photo_table.setUpdatesEnabled(True)
 
     def _render_student_location_table(self, result, file_entries):
-        """Render the unchanged assignment index in the personal matrix."""
+        """Use the same personal placements as the JSON and exports."""
         self.student_location_table.populate_records(
             self._known_locations(result), self.roster.students,
             index_records_by_student_location(result), file_entries,
+            progress=self._table_progress,
         )
+        self._style_virtual_columns(result)
 
     def _known_locations(self, result: BuildResult) -> list[str]:
-        return sorted(
-            {
-                record.location
-                for record in result.records.values()
-                if record.location and record.location.casefold() != "unknown"
-            },
-            key=str.casefold,
-        )
+        real = {}
+        for record in result.records.values():
+            if record.location and record.location.casefold() != "unknown":
+                real.setdefault(record.location.casefold(), record.location)
+        # A colliding column can be renamed via its header before publication.
+        for name in result.virtual.names:
+            real.pop(name.casefold(), None)
+        return sorted(real.values(), key=str.casefold) + result.virtual.names
 
     def _student_cell_content(self, student_ids: set[str], *, compact: bool) -> tuple[str, str]:
         full_list = ", ".join(
