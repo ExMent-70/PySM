@@ -1,4 +1,4 @@
-# run_batch_rename.py
+"""Пакетное переименование файлов по шаблону с переменными контекста PySM."""
 
 # 1. БЛОК: Импорты
 # ==============================================================================
@@ -79,10 +79,19 @@ def main():
         tqdm.write("ERROR: Source directory (--br_source_dir) must be specified.")
         sys.exit(1)
 
-    for param_name in ("br_template", "br_prefix", "br_suffix"):
-        value = getattr(config, param_name)
+    template = config.br_template or ""
+    prefix = config.br_prefix if "%prefix%" in template else ""
+    suffix = config.br_suffix if "%suffix%" in template else ""
+    for param_name, value in (
+        ("br_template", template),
+        ("br_prefix", prefix),
+        ("br_suffix", suffix),
+    ):
         if value and re.search(r"\{[^{}]+\}", value):
-            tqdm.write(f"ERROR: Unresolved context template in {param_name}: {value}")
+            tqdm.write(
+                f"Ошибка в параметре {param_name}. "
+                f"Не удалось подставить значение переменной контекста в «{value}»."
+            )
             sys.exit(1)
 
     if config.br_start_index < 0:
@@ -96,11 +105,11 @@ def main():
     exit_code = pysm_operations.perform_batch_rename_operation(
         source_dir_str=config.br_source_dir,
         include_patterns=config.br_include,
-        rename_template=config.br_template,
+        rename_template=template,
         start_index=config.br_start_index,
         index_digits=config.br_index_digits,
-        prefix=config.br_prefix,
-        suffix=config.br_suffix,
+        prefix=prefix,
+        suffix=suffix,
         recursive=br_recursive,
         on_conflict=config.br_on_conflict,
         dry_run=br_dry_run,

@@ -4,7 +4,7 @@ import logging
 import re
 from typing import List, Optional, Dict, Union, TYPE_CHECKING, Set, Tuple
 
-from PySide6.QtCore import Qt, QSize, Slot, QModelIndex, QMimeData
+from PySide6.QtCore import Qt, QSize, Slot, QModelIndex, QMimeData, QEvent
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QTreeView, QPushButton,
     QAbstractItemView, QStyle, QMessageBox, QComboBox, QLabel, QMenu, QDialog,
@@ -52,6 +52,15 @@ class HorizontalScrollArea(QScrollArea):
 # --- КОНЕЦ ИЗМЕНЕНИЙ ---
 
 
+def _containing_set_item(item: Optional[QStandardItem]) -> Optional[QStandardItem]:
+    """Находит пакет независимо от числа визуальных родителей экземпляра."""
+    while item is not None:
+        if isinstance(item.data(Qt.ItemDataRole.UserRole), ScriptSetNodeModel):
+            return item
+        item = item.parent()
+    return None
+
+
 class CollectionModel(QStandardItemModel):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -90,14 +99,8 @@ class CollectionModel(QStandardItemModel):
                         temp_parent = temp_parent.parent()
                 return True
         elif isinstance(source_data, ScriptSetEntryModel):
-            source_parent = self.dragged_item.parent()
-            target_parent = None
-            if target_data and isinstance(target_data, ScriptSetEntryModel):
-                target_parent = target_item.parent()
-            elif target_data and isinstance(target_data, ScriptSetNodeModel):
-                target_parent = target_item
-            if source_parent and target_parent and source_parent == target_parent:
-                return True
+            source_set = _containing_set_item(self.dragged_item)
+            return source_set is not None and source_set == _containing_set_item(target_item)
         return False
 
 
@@ -115,6 +118,7 @@ class ScriptCollectionWidget(QWidget):
         self.theme_manager = theme_manager
         self.locale_manager = locale_manager
         self.expanded_ids: Set[str] = set()
+        self._collapsed_instances: Set[str] = set()
         self._items_by_instance_id: Dict[str, QStandardItem] = {}
 
         self._init_ui()
@@ -143,6 +147,8 @@ class ScriptCollectionWidget(QWidget):
             self.collection_tree_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             self.collection_tree_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self.collection_tree_view.setUniformRowHeights(True)
+            self.collection_tree_view.setExpandsOnDoubleClick(False)
+            self.collection_tree_view.installEventFilter(self)
 
             # --- НАЧАЛО ИЗМЕНЕНИЙ ---
             # Панель избранных скриптов (Quick Access)
@@ -419,15 +425,26 @@ class ScriptCollectionWidget(QWidget):
 
     @Slot(QModelIndex)
     def _on_item_expanded(self, index: QModelIndex):
-        item = self.collection_model.itemFromIndex(index)
-        if item and (item_data := item.data(Qt.ItemDataRole.UserRole)) and hasattr(item_data, "id"):
-            self.expanded_ids.add(item_data.id)
+        data = index.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, ScriptSetEntryModel):
+            self._collapsed_instances.discard(data.instance_id)
+        elif data:
+            self.expanded_ids.add(data.id)
 
     @Slot(QModelIndex)
     def _on_item_collapsed(self, index: QModelIndex):
-        item = self.collection_model.itemFromIndex(index)
-        if item and (item_data := item.data(Qt.ItemDataRole.UserRole)) and hasattr(item_data, "id") and item_data.id in self.expanded_ids:
-            self.expanded_ids.remove(item_data.id)
+        data = index.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, ScriptSetEntryModel):
+            self._collapsed_instances.add(data.instance_id)
+            # Иначе восстановление скрытого выделения снова раскроет ветку.
+            parent = self.collection_tree_view.currentIndex().parent()
+            while parent.isValid():
+                if parent == index:
+                    self.collection_tree_view.setCurrentIndex(index)
+                    break
+                parent = parent.parent()
+        elif data:
+            self.expanded_ids.discard(data.id)
 
     @Slot(str, object)
     def _on_script_status_changed(self, instance_id: str, status: Optional[ScriptRunStatus]):
@@ -495,11 +512,17 @@ class ScriptCollectionWidget(QWidget):
 
     def _restore_expanded_state(self, parent_item: QStandardItem):
         for row in range(parent_item.rowCount()):
-            if child_item := parent_item.child(row):
-                item_data = child_item.data(Qt.ItemDataRole.UserRole)
-                if item_data and hasattr(item_data, "id") and item_data.id in self.expanded_ids:
-                    self.collection_tree_view.expand(child_item.index())
-                    if child_item.hasChildren(): self._restore_expanded_state(child_item)
+            child = parent_item.child(row)
+            if not child.hasChildren():
+                continue
+            data = child.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, ScriptSetEntryModel):
+                expand = data.instance_id not in self._collapsed_instances
+            else:
+                expand = data.id in self.expanded_ids
+            if expand:
+                self.collection_tree_view.expand(child.index())
+            self._restore_expanded_state(child)
 
     def _populate_collection_recursive(self, parent_qt_item: QStandardItem, nodes_data: List[SetHierarchyNodeType]):
         for node_data in nodes_data:
@@ -515,6 +538,8 @@ class ScriptCollectionWidget(QWidget):
             elif isinstance(node_data, ScriptSetNodeModel):
                 node_item.setIcon(icons.get_qicon("INSTANCE_SET"))
                 parent_qt_item.appendRow(node_item)
+                # Для каждого уровня храним последнего возможного родителя.
+                parents = [node_item]
                 for entry in node_data.script_entries:
                     script_info = self.controller.get_script_info_by_id(entry.id)
                     display_name = entry.name or (script_info.name if script_info else self.locale_manager.get("collection_widget.script_not_found_format", id=entry.id))
@@ -538,7 +563,9 @@ class ScriptCollectionWidget(QWidget):
                         entry_item.setIcon(icons.get_qicon("ERROR"))
                         entry_item.setForeground(QColor("red"))
 
-                    node_item.appendRow(entry_item)
+                    del parents[entry.indent_level + 1:]
+                    parents[-1].appendRow(entry_item)
+                    parents.append(entry_item)
 
     def _get_selected_qstandarditem(self) -> Optional[QStandardItem]:
         selected_indexes = self.collection_tree_view.selectedIndexes()
@@ -553,6 +580,10 @@ class ScriptCollectionWidget(QWidget):
         for row in range(root.rowCount()):
             if item := root.child(row):
                 if (found_index := self._find_item_recursive(item, node_id)).isValid():
+                    parent = found_index.parent()
+                    while parent.isValid():
+                        self.collection_tree_view.expand(parent)
+                        parent = parent.parent()
                     self.collection_tree_view.setCurrentIndex(found_index)
                     return
 
@@ -576,9 +607,8 @@ class ScriptCollectionWidget(QWidget):
         if isinstance(selected_data, ScriptSetNodeModel):
             node_id_to_activate = selected_data.id
         elif isinstance(selected_data, ScriptSetEntryModel):
-            if (item := self._get_selected_qstandarditem()) and item.parent():
-                if isinstance(parent_data := item.parent().data(Qt.ItemDataRole.UserRole), ScriptSetNodeModel):
-                    node_id_to_activate = parent_data.id
+            if set_item := _containing_set_item(selected_item):
+                node_id_to_activate = set_item.data(Qt.ItemDataRole.UserRole).id
         self.controller.set_active_script_set_node(node_id_to_activate)
         self._update_buttons_state()
 
@@ -645,6 +675,22 @@ class ScriptCollectionWidget(QWidget):
     # --- КОНЕЦ ИЗМЕНЕНИЙ ---
 
 
+    def eventFilter(self, watched, event):
+        """Перехватывает Tab до стандартного переключения фокуса Qt."""
+        if event.type() == QEvent.Type.KeyPress and watched is self.collection_tree_view:
+            if event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab) and event.modifiers() in (
+                Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier,
+            ):
+                entry = self._get_data_from_selected_item()
+                if isinstance(entry, ScriptSetEntryModel) and not self.controller.is_busy():
+                    outdent = (
+                        event.key() == Qt.Key.Key_Backtab
+                        or event.modifiers() == Qt.KeyboardModifier.ShiftModifier
+                    )
+                    self.controller.change_instance_indent(entry.instance_id, -1 if outdent else 1)
+                    return True
+        return super().eventFilter(watched, event)
+
     @Slot("QPoint")
     def _show_context_menu(self, position):
         if self.controller.is_busy(): return
@@ -665,14 +711,12 @@ class ScriptCollectionWidget(QWidget):
             parent_id_for_new_node = item_data.id # Для создания узлов "после"
             if item and item.parent():
                 parent_folder_for_import = item.parent().data(Qt.ItemDataRole.UserRole)
-        elif item and item.parent(): # Если выбран экземпляр скрипта
-            parent_data = item.parent().data(Qt.ItemDataRole.UserRole)
-            if isinstance(parent_data, SetFolderNodeModel):
-                parent_id_for_new_node = parent_data.id
-                parent_folder_for_import = parent_data
-            elif isinstance(parent_data, ScriptSetNodeModel): # Родитель - набор
-                 if item.parent().parent(): # Ищем "дедушку" - папку
-                     parent_folder_for_import = item.parent().parent().data(Qt.ItemDataRole.UserRole)
+        elif isinstance(item_data, ScriptSetEntryModel):
+            set_item = _containing_set_item(item)
+            if not set_item:
+                return
+            if set_item.parent():
+                parent_folder_for_import = set_item.parent().data(Qt.ItemDataRole.UserRole)
         
         # Если клик был не на элементе, но есть корневая папка
         if not parent_folder_for_import:
@@ -752,19 +796,24 @@ class ScriptCollectionWidget(QWidget):
             action_change_tree_icon = QAction(self.locale_manager.get("collection_widget.context_menu.change_icon"), self)
             action_change_tree_icon.setIcon(icons.get_qicon("SETTINGS"))
             
-            # Находим ID родительского набора, он нужен для обновления
-            parent_set_id = None
-            if item and item.parent():
-                parent_data = item.parent().data(Qt.ItemDataRole.UserRole)
-                if isinstance(parent_data, ScriptSetNodeModel):
-                    parent_set_id = parent_data.id
-            
-            if parent_set_id:
-                action_change_tree_icon.triggered.connect(
-                    lambda: self._change_instance_icon_in_tree(parent_set_id, item_data)
+            parent_set_id = set_item.data(Qt.ItemDataRole.UserRole).id
+            action_change_tree_icon.triggered.connect(
+                lambda: self._change_instance_icon_in_tree(parent_set_id, item_data)
+            )
+            menu.addAction(action_change_tree_icon)
+            menu.addSeparator()
+
+            # Только предыдущий сосед может стать новым родителем при сдвиге вправо.
+            for key, shortcut, delta, enabled in (
+                ("indent_instance", "Tab", 1, item.row() > 0),
+                ("outdent_instance", "Shift+Tab", -1, item.parent() != set_item),
+            ):
+                label = self.locale_manager.get(f"collection_widget.context_menu.{key}")
+                action = menu.addAction(f"{label}\t{shortcut}")
+                action.setEnabled(enabled)
+                action.triggered.connect(
+                    lambda checked=False, step=delta: self.controller.change_instance_indent(item_data.instance_id, step)
                 )
-                menu.addAction(action_change_tree_icon)
-                
             menu.addSeparator()
             
             action_params = QAction(self.locale_manager.get("collection_widget.context_menu.configure_params"), self)
@@ -775,7 +824,6 @@ class ScriptCollectionWidget(QWidget):
             action_copy = QAction(self.locale_manager.get("collection_widget.context_menu.copy_instance"), self)
             action_duplicate = QAction(self.locale_manager.get("collection_widget.context_menu.duplicate_instance"), self)
             action_delete_entry = QAction(self.locale_manager.get("collection_widget.context_menu.delete_from_set"), self)
-            parent_set_id = self.controller.selected_set_node_id
             instance_id = item_data.instance_id
             action_copy.triggered.connect(lambda: self.controller.copy_script_instance_to_buffer(parent_set_id, instance_id))
             action_duplicate.triggered.connect(lambda: self.controller.duplicate_script_instance(parent_set_id, instance_id))
@@ -874,13 +922,29 @@ class ScriptCollectionWidget(QWidget):
         item = self.collection_model.itemFromIndex(index)
         if not item: return
         item_data = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(item_data, ScriptSetEntryModel): return
+        if not isinstance(item_data, ScriptSetEntryModel):
+            self.collection_tree_view.setExpanded(index, not self.collection_tree_view.isExpanded(index))
+            return
         
         # --- НАЧАЛО ИЗМЕНЕНИЙ ВНУТРИ БЛОКА ---
         # Теперь просто вызываем наш обновленный метод, передав ему копию данных
         self._show_script_instance_properties_dialog(item_data.model_copy(deep=True))
         # --- КОНЕЦ ИЗМЕНЕНИЙ ВНУТРИ БЛОКА ---        
         
+
+    @staticmethod
+    def _flat_drop_row(parent: QStandardItem, row: int, ids: List[str]) -> int:
+        """Находит позицию вставки в списке, включая скрытые строки свёрнутых веток."""
+        if 0 <= row < parent.rowCount():
+            following = parent.child(row)
+            return ids.index(following.data(Qt.ItemDataRole.UserRole).instance_id)
+        # Конец ветки находится перед следующим соседом одного из её предков.
+        while isinstance(parent.data(Qt.ItemDataRole.UserRole), ScriptSetEntryModel):
+            following = parent.parent().child(parent.row() + 1)
+            if following is not None:
+                return ids.index(following.data(Qt.ItemDataRole.UserRole).instance_id)
+            parent = parent.parent()
+        return len(ids)
 
     def _custom_drop_mime_data(self, data: QMimeData, action: Qt.DropAction, row: int, column: int, parent_index: QModelIndex) -> bool:
         if not self.collection_model.canDropMimeData(data, action, row, column, parent_index): return False
@@ -894,13 +958,17 @@ class ScriptCollectionWidget(QWidget):
             self.controller.move_node_in_collection(source_data.id, new_parent_id, row)
             return True
         elif isinstance(source_data, ScriptSetEntryModel):
-            source_parent_item = source_item.parent()
-            set_node_data = source_parent_item.data(Qt.ItemDataRole.UserRole)
+            target_item = self.collection_model.itemFromIndex(parent_index)
+            set_node_data = _containing_set_item(source_item).data(Qt.ItemDataRole.UserRole)
             current_ids = [entry.instance_id for entry in set_node_data.script_entries]
             dragged_id = source_data.instance_id
+            target_row = self._flat_drop_row(target_item, row, current_ids)
+            if current_ids.index(dragged_id) < target_row:
+                target_row -= 1
+            if current_ids[target_row] == dragged_id:
+                return False
             current_ids.remove(dragged_id)
-            if row == -1: current_ids.append(dragged_id)
-            else: current_ids.insert(row, dragged_id)
+            current_ids.insert(target_row, dragged_id)
             self.controller.reorder_scripts_in_active_set_node(current_ids)
             return True
         return False

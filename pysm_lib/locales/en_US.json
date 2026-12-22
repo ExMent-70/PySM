@@ -149,6 +149,8 @@
       "create_set": "Create Set Here",
       "rename": "Rename",
       "delete": "Delete",
+      "indent_instance": "Increase Indentation",
+      "outdent_instance": "Decrease Indentation",
       "configure_params": "Configure Parameters...",
       "delete_from_set": "Remove from Set",
       "copy_instance": "Copy Instance",

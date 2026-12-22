@@ -2,7 +2,7 @@
 
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtCore import Qt, QSignalBlocker, QTimer, Slot
 from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -142,19 +142,25 @@ class InstanceSelectionDialog(QDialog):
                 )
             return None
 
-        sets_map = {}
+        # Дерево отвечает за отображение, а плоские списки сохраняют порядок целей
+        # и позволяют выбирать экземпляры независимо от видимости и вложенности.
+        self._instances_by_set: dict[QTreeWidgetItem, list[QTreeWidgetItem]] = {}
+        self._expanded_before_search: dict[QTreeWidgetItem, bool] = {}
+        parents_by_set = {}
         first_checked_item: Optional[QTreeWidgetItem] = None
+        current_item: Optional[QTreeWidgetItem] = None
         for set_name, entry in script_entries:
-            if set_name not in sets_map:
+            if set_name not in parents_by_set:
                 set_item = QTreeWidgetItem([set_name])
                 set_item.setIcon(0, icons.get_qicon("INSTANCE_SET"))
-                # Включаем чекбокс и авто-управление детьми (Tristate)
-                set_item.setFlags(set_item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsAutoTristate)
+                set_item.setFlags(set_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 set_item.setCheckState(0, Qt.CheckState.Unchecked)
                 self.tree_widget.addTopLevelItem(set_item)
-                sets_map[set_name] = set_item
+                parents_by_set[set_name] = [set_item]
+                self._instances_by_set[set_item] = []
 
-            parent_item = sets_map[set_name]
+            parents = parents_by_set[set_name]
+            del parents[entry.indent_level + 1:]
 
             script_name = "Unknown Script"
             script_info: Optional[ScriptInfoModel] = None
@@ -167,9 +173,12 @@ class InstanceSelectionDialog(QDialog):
 
             display_name = entry.name or script_name
 
-            item = QTreeWidgetItem(parent_item, [display_name])
+            item = QTreeWidgetItem(parents[-1], [display_name])
+            self._instances_by_set[parents[0]].append(item)
+            parents.append(item)
             item.setData(0, Qt.ItemDataRole.UserRole, entry.instance_id)
             if current_instance_id and entry.instance_id == current_instance_id:
+                current_item = item
                 item.setText(0, self.locale_manager.get(
                     "dialogs.instance_editor.current_instance", name=display_name
                 ))
@@ -198,7 +207,8 @@ class InstanceSelectionDialog(QDialog):
             )
             item.setToolTip(0, tooltip_html)
 
-        self._set_initial_tree_state(first_checked_item)
+        self._set_initial_tree_state(first_checked_item or current_item, current_item)
+        self.tree_widget.itemChanged.connect(self._on_item_changed)
 
         button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -217,19 +227,46 @@ class InstanceSelectionDialog(QDialog):
 
     def _set_initial_tree_state(
         self,
-        first_checked_item: Optional[QTreeWidgetItem],
+        focus_item: Optional[QTreeWidgetItem],
+        current_item: Optional[QTreeWidgetItem],
     ) -> None:
-        """Сворачивает дерево и показывает первый отмеченный экземпляр."""
-        self.tree_widget.collapseAll()
-        if first_checked_item is None:
-            return
+        """Раскрывает пути ко всем целям и к настраиваемому экземпляру."""
+        for group, items in self._instances_by_set.items():
+            self._update_set_check_state(group)
+            for item in items:
+                if item is current_item or item.checkState(0) == Qt.CheckState.Checked:
+                    parent = item.parent()
+                    while parent is not None:
+                        parent.setExpanded(True)
+                        parent = parent.parent()
+        if focus_item is not None:
+            self.tree_widget.setCurrentItem(focus_item)
+            QTimer.singleShot(0, self._scroll_to_current_item)
 
-        parent_item = first_checked_item.parent()
-        if parent_item is not None:
-            parent_item.setExpanded(True)
+    def _update_set_check_state(self, group: QTreeWidgetItem) -> None:
+        """Флажок пакета учитывает все уровни, включая скрытые строки."""
+        items = self._instances_by_set[group]
+        count = sum(item.checkState(0) == Qt.CheckState.Checked for item in items)
+        if count == 0:
+            state = Qt.CheckState.Unchecked
+        elif count == len(items):
+            state = Qt.CheckState.Checked
+        else:
+            state = Qt.CheckState.PartiallyChecked
+        group.setCheckState(0, state)
 
-        self.tree_widget.setCurrentItem(first_checked_item)
-        QTimer.singleShot(0, self._scroll_to_current_item)
+    def _on_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
+        """Только флажок пакета меняет отметки других строк."""
+        with QSignalBlocker(self.tree_widget):
+            if item.parent() is None:
+                state = item.checkState(0)
+                for entry in self._instances_by_set[item]:
+                    entry.setCheckState(0, state)
+            else:
+                group = item.parent()
+                while group.parent() is not None:
+                    group = group.parent()
+                self._update_set_check_state(group)
 
     @Slot()
     def _scroll_to_current_item(self) -> None:
@@ -243,46 +280,45 @@ class InstanceSelectionDialog(QDialog):
 
     @Slot(str)
     def _filter_list(self, text: str):
-        search_text = text.lower()
-        for i in range(self.tree_widget.topLevelItemCount()):
-            top_item = self.tree_widget.topLevelItem(i)
-            any_visible = False
-            for j in range(top_item.childCount()):
-                child = top_item.child(j)
-                if search_text in child.text(0).lower():
-                    child.setHidden(False)
-                    any_visible = True
-                else:
-                    child.setHidden(True)
-            top_item.setHidden(not any_visible)
+        """Показывает совпадения вместе с путём от пакета до каждой строки."""
+        query = text.casefold()
+        if query and not self._expanded_before_search:
+            self._expanded_before_search = {
+                item: item.isExpanded()
+                for group, items in self._instances_by_set.items()
+                for item in [group, *items] if item.childCount()
+            }
+        for group, items in self._instances_by_set.items():
+            # В обратном порядке видимость дочерних строк известна до их родителей.
+            ancestors = set()
+            for item in reversed(items):
+                visible = item in ancestors or query in item.text(0).casefold()
+                item.setHidden(not visible)
+                if visible:
+                    ancestors.add(item.parent())
+            group.setHidden(group not in ancestors)
+            if query:
+                for ancestor in ancestors:
+                    ancestor.setExpanded(True)
+        if not query:
+            for item, expanded in self._expanded_before_search.items():
+                item.setExpanded(expanded)
+            self._expanded_before_search.clear()
 
     @Slot()
     def _clear_checkboxes(self):
-        """Снимает галочки со всех элементов дерева (надежный обход)."""
-        for i in range(self.tree_widget.topLevelItemCount()):
-            top_item = self.tree_widget.topLevelItem(i)
-            top_item.setCheckState(0, Qt.CheckState.Unchecked)
-            # Явно снимаем галочки с дочерних элементов для надежности
-            for j in range(top_item.childCount()):
-                child = top_item.child(j)
-                if child.flags() & Qt.ItemFlag.ItemIsUserCheckable:
-                    child.setCheckState(0, Qt.CheckState.Unchecked)
+        """Снимает отметки во всех пакетах, в том числе скрытых поиском."""
+        for group in self._instances_by_set:
+            group.setCheckState(0, Qt.CheckState.Unchecked)
 
     def get_selected_instance_id(self) -> Optional[str]:
         """Возвращает строку с ID выбранных экземпляров через запятую. Если пусто - возвращает ''."""
-        if self.result() == QDialog.DialogCode.Accepted:
-            selected_ids = list()  # Избегаем пустых скобок для парсера
-
-            for i in range(self.tree_widget.topLevelItemCount()):
-                top_item = self.tree_widget.topLevelItem(i)
-                for j in range(top_item.childCount()):
-                    child = top_item.child(j)
-                    if child.checkState(0) == Qt.CheckState.Checked:
-                        if child.flags() & Qt.ItemFlag.ItemIsEnabled:
-                            selected_ids.append(child.data(0, Qt.ItemDataRole.UserRole))
-            
-            # Возвращаем склеенную строку или пустую строку, если список пуст
-            return ",".join(selected_ids)
-
-        # Возвращаем None ТОЛЬКО если пользователь нажал Отмена (Cancel)
-        return None
+        if self.result() != QDialog.DialogCode.Accepted:
+            return None
+        return ",".join(
+            item.data(0, Qt.ItemDataRole.UserRole)
+            for items in self._instances_by_set.values()
+            for item in items
+            if item.checkState(0) == Qt.CheckState.Checked
+            and item.flags() & Qt.ItemFlag.ItemIsEnabled
+        )

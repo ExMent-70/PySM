@@ -842,13 +842,57 @@ class SetManager:
         self._rebuild_nodes_cache()
         return True
 
+    @staticmethod
+    def _branch_end(entries: List[ScriptSetEntryModel], index: int) -> int:
+        """Возвращает позицию сразу после всех потомков выбранного экземпляра."""
+        level = entries[index].indent_level
+        end = index + 1
+        while end < len(entries) and entries[end].indent_level > level:
+            end += 1
+        return end
+
+    @staticmethod
+    def _normalize_entry_indents(entries: List[ScriptSetEntryModel]) -> None:
+        """После перемещения строки закрывает пропуски уровней у всей группы."""
+        max_level = 0
+        for index, entry in enumerate(entries):
+            if entry.indent_level > max_level:
+                offset = entry.indent_level - max_level
+                for i in range(index, len(entries)):
+                    if entries[i].indent_level <= max_level:
+                        break
+                    entries[i].indent_level = max(max_level, entries[i].indent_level - offset)
+            max_level = entry.indent_level + 1
+
+    def change_instance_indent(self, set_node_id: str, instance_id: str, delta: int) -> bool:
+        """Сдвигает ветку на один уровень, сохраняя линейный порядок экземпляров."""
+        node = self.get_set_node_by_id(set_node_id)
+        if not node or delta not in (-1, 1):
+            return False
+        entries = node.script_entries
+        index = next((i for i, e in enumerate(entries) if e.instance_id == instance_id), None)
+        if index is None or index == 0:
+            return False
+        level = entries[index].indent_level
+        if not 0 <= level + delta <= entries[index - 1].indent_level + 1:
+            return False
+
+        for entry in entries[index:self._branch_end(entries, index)]:
+            entry.indent_level += delta
+        self._set_dirty(True)
+        return True
+
     def add_script_entry_model_to_set(
         self, set_node_id: str, script_entry_model: ScriptSetEntryModel
     ) -> Optional[ScriptSetEntryModel]:
         target_set = self.get_set_node_by_id(set_node_id)
         if not target_set:
             return None
-        target_set.script_entries.append(script_entry_model)
+        entries = target_set.script_entries
+        max_level = entries[-1].indent_level + 1 if entries else 0
+        if script_entry_model.indent_level > max_level:
+            script_entry_model.indent_level = max_level
+        entries.append(script_entry_model)
         self._set_dirty(True)
         return script_entry_model
 
@@ -858,13 +902,14 @@ class SetManager:
         target_set = self.get_set_node_by_id(set_node_id)
         if not target_set:
             return False
-        initial_len = len(target_set.script_entries)
-        target_set.script_entries = [
-            e
-            for e in target_set.script_entries
-            if e.instance_id != instance_id_to_remove
-        ]
-        if len(target_set.script_entries) < initial_len:
+        entries = target_set.script_entries
+        for index, entry in enumerate(entries):
+            if entry.instance_id != instance_id_to_remove:
+                continue
+            # Поднимаем всю ветку, даже если рядом есть другой возможный родитель.
+            for child in entries[index + 1:self._branch_end(entries, index)]:
+                child.indent_level -= 1
+            entries.pop(index)
             self._cleanup_orphaned_favorites()
             self._set_dirty(True)
             return True
@@ -883,6 +928,7 @@ class SetManager:
             target_set.script_entries = [
                 entries_map[inst_id] for inst_id in new_ordered_instance_ids
             ]
+            self._normalize_entry_indents(target_set.script_entries)
             self._set_dirty(True)
             return True
         except KeyError:

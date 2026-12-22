@@ -1290,6 +1290,14 @@ class AppController(QObject):
             self._request_collection_view_update(parent_id)
             self.collection_dirty_state_changed.emit(True)
 
+    def change_instance_indent(self, instance_id: str, delta: int):
+        """Меняет только визуальную вложенность в активном наборе."""
+        if self.is_busy() or not self.selected_set_node_id:
+            return
+        if self.set_manager.change_instance_indent(self.selected_set_node_id, instance_id, delta):
+            self._request_collection_view_update(instance_id)
+            self.collection_dirty_state_changed.emit(True)
+
     def reorder_scripts_in_active_set_node(self, new_ordered_ids: List[str]):
         if not self.selected_set_node_id:
             return

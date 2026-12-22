@@ -216,6 +216,10 @@ class ScriptSetEntryModel(BaseModel):
     instance_id: str = Field(
         default_factory=lambda: f"instance_{uuid.uuid4().hex[:12]}"
     )
+    indent_level: int = Field(
+        default=0, ge=0, exclude_if=lambda level: level == 0,
+        description="Отступ в дереве рабочего процесса. Не влияет на порядок запуска.",
+    )
     name: Optional[str] = Field(
         default=None,
         description="Пользовательское имя для экземпляра скрипта в наборе.",
