@@ -2,7 +2,7 @@
   "description": "Скрипт управляет потоком выполнения в наборах PySM по результату read-only проверки файла или папки. Проверяет существование и тип пути, пустоту папки и наличие файлов по glob-шаблонам. Поддерживает рекурсивный поиск и шаблоны переменных контекста.",
   "category": "Управление потоком",
   "author": "Андрей Пугачев | t.me/pugachev_fotodeti03",
-  "version": "2.2026.12.10",
+  "version": "2.2026.12.23",
   "command_line_args_meta": {
     "checked-path": {
       "type": "string",
@@ -42,12 +42,12 @@
       "required": false,
       "default": false
     },
-    "then-instance-id": {
+    "instance-id-then": {
       "type": "instance",
       "description": "ID экземпляра скрипта, на который будет выполнен переход при истинном результате условия.",
       "required": true
     },
-    "else-instance-id": {
+    "instance-id-else": {
       "type": "instance",
       "description": "ID экземпляра скрипта, на который будет выполнен переход при ложном результате. Если оставить пустым, выполнение продолжится по стандартному порядку.",
       "required": false

@@ -132,13 +132,13 @@ def get_config() -> Namespace:
         help="Искать подходящие файлы во вложенных папках.",
     )
     parser.add_argument(
-        "--then-instance-id",
+        "--instance-id-then",
         type=str,
         required=True,
         help="ID экземпляра скрипта при истинном результате.",
     )
     parser.add_argument(
-        "--else-instance-id",
+        "--instance-id-else",
         type=str,
         default=None,
         help=(
@@ -421,11 +421,11 @@ def log_compact_condition(
 
 def select_target_id(
     is_true: bool,
-    then_instance_id: str,
-    else_instance_id: Optional[str],
+    instance_id_then: str,
+    instance_id_else: Optional[str],
 ) -> Optional[str]:
     """Выбирает целевой instance_id для результата условия."""
-    return then_instance_id if is_true else else_instance_id
+    return instance_id_then if is_true else instance_id_else
 
 
 def main() -> None:
@@ -445,9 +445,9 @@ def main() -> None:
 
     try:
         checked_path_text = ensure_required_text(config.checked_path, "checked-path")
-        then_instance_id = ensure_required_text(
-            config.then_instance_id,
-            "then-instance-id",
+        instance_id_then = ensure_required_text(
+            config.instance_id_then,
+            "instance-id-then",
         )
         patterns = normalize_patterns(config.patterns)
         if config.condition in FILE_SEARCH_CONDITIONS:
@@ -457,7 +457,7 @@ def main() -> None:
         sys.exit(1)
 
     checked_path = Path(checked_path_text)
-    else_instance_id = normalize_optional_instance_id(config.else_instance_id)
+    instance_id_else = normalize_optional_instance_id(config.instance_id_else)
     result = evaluate_path_condition(
         checked_path=checked_path,
         condition=config.condition,
@@ -466,8 +466,8 @@ def main() -> None:
     )
     target_id = select_target_id(
         is_true=result.is_true,
-        then_instance_id=then_instance_id,
-        else_instance_id=else_instance_id,
+        instance_id_then=instance_id_then,
+        instance_id_else=instance_id_else,
     )
 
     if config.log_format == LOG_FORMAT_COMPACT:

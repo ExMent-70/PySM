@@ -1,5 +1,12 @@
 # История изменений py_path_if_else
 
+## 2.2026.12.23
+
+### Изменено
+
+- Параметры переходов переименованы: `then-instance-id` в
+  `instance-id-then`, `else-instance-id` в `instance-id-else`.
+
 ## 2.2026.12.10
 
 ### Добавлено

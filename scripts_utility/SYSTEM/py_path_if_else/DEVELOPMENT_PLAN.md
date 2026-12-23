@@ -28,8 +28,8 @@ scripts_utility/SYSTEM/py_path_if_else/
 - `--condition` — файловое условие;
 - `--patterns` — glob-шаблоны для поиска файлов, по умолчанию `*`;
 - `--recursive` — поиск во вложенных папках;
-- `--then-instance-id` — переход при результате `TRUE`;
-- `--else-instance-id` — необязательный переход при результате `FALSE`.
+- `--instance-id-then` — переход при результате `TRUE`;
+- `--instance-id-else` — необязательный переход при результате `FALSE`.
 
 Имя `checked_path` позволяет `ConfigResolver` автоматически подставлять переменные
 контекста и разрешать относительные пути. Имена `condition` и `patterns` намеренно

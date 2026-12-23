@@ -12,9 +12,9 @@
        и ID целевых экземпляров скриптов.
     2. Читает значение переменной из контекста PySM через get_structured().
     3. Проверяет условие.
-    4. Если условие истинно, направляет выполнение на then-instance-id.
-    5. Если условие ложно, направляет выполнение на else-instance-id.
-    6. Если else-instance-id не задан, выполнение продолжается штатно.
+    4. Если условие истинно, направляет выполнение на instance-id-then.
+    5. Если условие ложно, направляет выполнение на instance-id-else.
+    6. Если instance-id-else не задан, выполнение продолжается штатно.
     7. При необходимости удаляет проверенную переменную из контекста.
 
 Особенности:
@@ -222,14 +222,14 @@ def get_config() -> Namespace:
     )
 
     parser.add_argument(
-        "--then-instance-id",
+        "--instance-id-then",
         type=str,
         required=True,
         help="ID экземпляра скрипта, если условие истинно.",
     )
 
     parser.add_argument(
-        "--else-instance-id",
+        "--instance-id-else",
         type=str,
         default=None,
         help=(
@@ -760,15 +760,15 @@ def main() -> None:
             config.if_variable_name,
             "if-variable-name",
         )
-        then_instance_id = ensure_required_text(
-            config.then_instance_id,
-            "then-instance-id",
+        instance_id_then = ensure_required_text(
+            config.instance_id_then,
+            "instance-id-then",
         )
     except ValueError as e:
         logger.error("КРИТИЧЕСКАЯ ОШИБКА: %s", e)
         sys.exit(1)
 
-    else_instance_id = normalize_optional_instance_id(config.else_instance_id)
+    instance_id_else = normalize_optional_instance_id(config.instance_id_else)
 
     variable_exists = context_value_exists(pysm_context, variable_name)
     actual_value = pysm_context.get_structured(variable_name)
@@ -781,7 +781,7 @@ def main() -> None:
         configured_value_type=config.if_value_type,
     )
 
-    target_id = then_instance_id if condition_result.is_true else else_instance_id
+    target_id = instance_id_then if condition_result.is_true else instance_id_else
 
     if config.log_format == LOG_FORMAT_COMPACT:
         log_compact_condition(

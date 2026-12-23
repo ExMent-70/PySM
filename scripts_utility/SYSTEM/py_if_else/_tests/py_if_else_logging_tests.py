@@ -73,8 +73,8 @@ class CompactLoggingTests(unittest.TestCase):
             if_operator=module.OP_EQ,
             if_comparison_value="yes",
             if_value_type=module.VALUE_TYPE_AUTO,
-            then_instance_id="then-id",
-            else_instance_id="else-id",
+            instance_id_then="then-id",
+            instance_id_else="else-id",
             clear_variable=True,
             log_format=module.LOG_FORMAT_COMPACT,
         )
@@ -153,13 +153,15 @@ class ConfigurationTests(unittest.TestCase):
             module.OP_EQ,
             "--if-comparison-value",
             "yes",
-            "--then-instance-id",
+            "--instance-id-then",
             "then-id",
         ]
 
         with patch.object(sys, "argv", argv):
             config = module.get_config()
 
+        self.assertEqual(config.instance_id_then, "then-id")
+        self.assertIsNone(config.instance_id_else)
         self.assertEqual(config.log_format, module.LOG_FORMAT_FULL)
 
 

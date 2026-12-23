@@ -61,11 +61,11 @@ PySM. При прямом запуске — от текущей рабочей 
 
 Параметр применяется только к условиям поиска файлов.
 
-### `then-instance-id`
+### `instance-id-then`
 
 Обязательный ID экземпляра скрипта для перехода при результате `TRUE`.
 
-### `else-instance-id`
+### `instance-id-else`
 
 Необязательный ID экземпляра скрипта для перехода при результате `FALSE`. Если
 он не задан, PySM продолжит выполнение набора по стандартному порядку.
@@ -147,8 +147,8 @@ PySM. При прямом запуске — от текущей рабочей 
 ```text
 checked-path = {wf_session_path}/Output/report.html
 condition = файл существует
-then-instance-id = open_report
-else-instance-id = create_report
+instance-id-then = open_report
+instance-id-else = create_report
 ```
 
 ### Проверка пустой папки
@@ -156,8 +156,8 @@ else-instance-id = create_report
 ```text
 checked-path = {wf_session_path}/Output
 condition = папка пуста
-then-instance-id = prepare_output
-else-instance-id = process_output
+instance-id-then = prepare_output
+instance-id-else = process_output
 ```
 
 ### Поиск изображений в одной папке
