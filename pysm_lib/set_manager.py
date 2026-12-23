@@ -7,7 +7,7 @@ import os
 import tempfile
 import time
 import uuid
-from typing import Any, List, Optional, Dict, Tuple, Union
+from typing import Any, Callable, List, Optional, Dict, Tuple
 
 
 from .models import (
@@ -727,6 +727,13 @@ class SetManager:
     def get_all_nodes_for_display(self) -> List[SetHierarchyNodeType]:
         return self.current_collection_model.root_nodes
 
+    def get_all_script_sets(self) -> List[ScriptSetNodeModel]:
+        """Возвращает пакеты из всех папок активного рабочего процесса."""
+        return [
+            node for node in self._nodes_by_id_cache.values()
+            if isinstance(node, ScriptSetNodeModel)
+        ]
+
     def add_folder_node(
         self, name: str, parent_folder_id: Optional[str] = None, **kwargs
     ) -> Optional[SetFolderNodeModel]:
@@ -851,19 +858,6 @@ class SetManager:
             end += 1
         return end
 
-    @staticmethod
-    def _normalize_entry_indents(entries: List[ScriptSetEntryModel]) -> None:
-        """После перемещения строки закрывает пропуски уровней у всей группы."""
-        max_level = 0
-        for index, entry in enumerate(entries):
-            if entry.indent_level > max_level:
-                offset = entry.indent_level - max_level
-                for i in range(index, len(entries)):
-                    if entries[i].indent_level <= max_level:
-                        break
-                    entries[i].indent_level = max(max_level, entries[i].indent_level - offset)
-            max_level = entry.indent_level + 1
-
     def change_instance_indent(self, set_node_id: str, instance_id: str, delta: int) -> bool:
         """Сдвигает ветку на один уровень, сохраняя линейный порядок экземпляров."""
         node = self.get_set_node_by_id(set_node_id)
@@ -897,8 +891,9 @@ class SetManager:
         return script_entry_model
 
     def remove_script_entry_from_set(
-        self, set_node_id: str, instance_id_to_remove: str
+        self, set_node_id: str, instance_id_to_remove: str, include_children: bool = False
     ) -> bool:
+        """Удаляет ветку целиком или поднимает потомков удаляемого экземпляра."""
         target_set = self.get_set_node_by_id(set_node_id)
         if not target_set:
             return False
@@ -906,33 +901,130 @@ class SetManager:
         for index, entry in enumerate(entries):
             if entry.instance_id != instance_id_to_remove:
                 continue
-            # Поднимаем всю ветку, даже если рядом есть другой возможный родитель.
-            for child in entries[index + 1:self._branch_end(entries, index)]:
-                child.indent_level -= 1
-            entries.pop(index)
+            end = self._branch_end(entries, index)
+            if include_children:
+                del entries[index:end]
+            else:
+                for child in entries[index + 1:end]:
+                    child.indent_level -= 1
+                entries.pop(index)
             self._cleanup_orphaned_favorites()
             self._set_dirty(True)
             return True
         return False
 
-    def reorder_script_entries_in_set(
-        self, set_node_id: str, new_ordered_instance_ids: List[str]
+    def get_script_branch(
+        self, set_id: str, instance_id: str, include_children: bool = True
+    ) -> List[ScriptSetEntryModel]:
+        """Возвращает экземпляры в порядке пакета независимо от раскрытия дерева."""
+        node = self.get_set_node_by_id(set_id)
+        if node:
+            entries = node.script_entries
+            for index, entry in enumerate(entries):
+                if entry.instance_id == instance_id:
+                    end = self._branch_end(entries, index) if include_children else index + 1
+                    return entries[index:end]
+        return []
+
+    @staticmethod
+    def clone_script_entries(
+        entries: List[ScriptSetEntryModel],
+        is_reference: Optional[Callable[[ScriptSetEntryModel, str], bool]] = None,
+    ) -> List[ScriptSetEntryModel]:
+        """Создаёт независимые копии и перенаправляет ссылки внутри копируемого блока."""
+        copies = [entry.create_copy() for entry in entries]
+        id_map = {old.instance_id: new.instance_id for old, new in zip(entries, copies)}
+
+        def remap(value: str) -> str:
+            parts = value.split(",")
+            for index, part in enumerate(parts):
+                old_id = part.strip()
+                if old_id and old_id in id_map:
+                    parts[index] = part.replace(old_id, id_map[old_id])
+            return ",".join(parts)
+
+        for entry in copies:
+            for name, arg in entry.command_line_args.items():
+                if is_reference and not is_reference(entry, name):
+                    continue
+                if isinstance(arg.value, str):
+                    arg.value = remap(arg.value)
+                elif isinstance(arg.value, list):
+                    arg.value = [remap(item) for item in arg.value]
+        return copies
+
+    def insert_script_branch(
+        self, set_id: str, branch: List[ScriptSetEntryModel], after_id: Optional[str] = None
     ) -> bool:
-        target_set = self.get_set_node_by_id(set_node_id)
-        if not target_set:
+        """Вставляет готовые копии в конец пакета или сразу после ветки соседа."""
+        node = self.get_set_node_by_id(set_id)
+        if not node or not branch:
             return False
-        entries_map = {e.instance_id: e for e in target_set.script_entries}
-        if set(new_ordered_instance_ids) != set(entries_map.keys()):
+        entries = node.script_entries
+        position, level = len(entries), 0
+        if after_id is not None:
+            index = next((i for i, e in enumerate(entries) if e.instance_id == after_id), None)
+            if index is None:
+                return False
+            position = self._branch_end(entries, index)
+            level = entries[index].indent_level
+        shift = level - branch[0].indent_level
+        for entry in branch:
+            entry.indent_level += shift
+        entries[position:position] = branch
+        self._set_dirty(True)
+        return True
+
+    def move_script_branch(
+        self, set_node_id: str, instance_id: str, parent_id: Optional[str], row: int,
+        target_set_id: Optional[str] = None,
+    ) -> bool:
+        """Переносит ветку между детьми родителя, в том числе в другой пакет."""
+        source_set = self.get_set_node_by_id(set_node_id)
+        target_set = source_set if target_set_id is None else self.get_set_node_by_id(target_set_id)
+        if not source_set or not target_set or row < -1:
             return False
-        try:
-            target_set.script_entries = [
-                entries_map[inst_id] for inst_id in new_ordered_instance_ids
-            ]
-            self._normalize_entry_indents(target_set.script_entries)
-            self._set_dirty(True)
-            return True
-        except KeyError:
+        source = source_set.script_entries
+        entries = target_set.script_entries
+        start = next((i for i, e in enumerate(source) if e.instance_id == instance_id), None)
+        if start is None:
             return False
+        end = self._branch_end(source, start)
+
+        if parent_id is None:
+            first, limit, level = 0, len(entries), 0
+        else:
+            parent = next((i for i, e in enumerate(entries) if e.instance_id == parent_id), None)
+            if parent is None or (source is entries and start <= parent < end):
+                return False
+            first = parent + 1
+            limit = self._branch_end(entries, parent)
+            level = entries[parent].indent_level + 1
+
+        # Qt считает только прямых детей до переноса, включая саму ветку.
+        target = limit if row == -1 else first
+        for _ in range(row):
+            if target >= limit:
+                return False
+            target = self._branch_end(entries, target)
+
+        shift = level - source[start].indent_level
+        if source is entries:
+            if start < target < end:
+                return False
+            if target >= end:
+                target -= end - start
+            if target == start and shift == 0:
+                return False
+
+        branch = source[start:end]
+        if shift:
+            for entry in branch:
+                entry.indent_level += shift
+        del source[start:end]
+        entries[target:target] = branch
+        self._set_dirty(True)
+        return True
 
     def get_script_entry_by_instance_id(
         self, set_node_id: str, instance_id: str
@@ -1034,56 +1126,13 @@ class SetManager:
             return None
 
         try:
-            # 1. Десериализация и создание карты сопоставления ID
             original_set_node = ScriptSetNodeModel.model_validate_json(json_data)
             
             # Новый ID для самого набора
             new_set_id = f"setnode_{uuid.uuid4().hex[:12]}"
             
-            id_map: Dict[str, str] = {}
-            new_script_entries: List[ScriptSetEntryModel] = []
+            new_script_entries = self.clone_script_entries(original_set_node.script_entries)
 
-            for entry in original_set_node.script_entries:
-                old_instance_id = entry.instance_id
-                new_instance_id = f"instance_{uuid.uuid4().hex[:12]}"
-                id_map[old_instance_id] = new_instance_id
-                
-                # Создаем копию элемента с новым ID
-                new_entry = entry.model_copy(deep=True)
-                new_entry.instance_id = new_instance_id
-                new_script_entries.append(new_entry)
-            
-            # 2. Обновление ссылок в параметрах
-            for new_entry in new_script_entries:
-                if not new_entry.command_line_args:
-                    continue
-                
-                # Проходим по всем аргументам командной строки
-                for arg_name, arg_value_enabled_model in new_entry.command_line_args.items():
-                    value = arg_value_enabled_model.value
-                    
-                    if isinstance(value, str):
-                        if value in id_map:
-                            arg_value_enabled_model.value = id_map[value]
-                        elif "," in value:
-                            parts = value.split(",")
-                            for index, part in enumerate(parts):
-                                old_id = part.strip()
-                                if old_id in id_map:
-                                    start = len(part) - len(part.lstrip())
-                                    end = len(part.rstrip())
-                                    parts[index] = part[:start] + id_map[old_id] + part[end:]
-                            arg_value_enabled_model.value = ",".join(parts)
-                    elif isinstance(value, list):
-                        # Если значение - список, проверяем каждый элемент списка
-                        updated_list: List[Union[str, int, float, bool, dict]] = []
-                        for item in value:
-                            if isinstance(item, str) and item in id_map:
-                                updated_list.append(id_map[item])
-                            else:
-                                updated_list.append(item)
-                        arg_value_enabled_model.value = updated_list
-            
             # Создаем новый объект ScriptSetNodeModel с новым ID и обновленными элементами
             imported_set_node = ScriptSetNodeModel(
                 id=new_set_id,
@@ -1092,7 +1141,6 @@ class SetManager:
                 script_entries=new_script_entries
             )
 
-            # 3. Добавление в коллекцию
             parent_folder.children.append(imported_set_node)
             self._rebuild_nodes_cache()
             self._set_dirty(True)

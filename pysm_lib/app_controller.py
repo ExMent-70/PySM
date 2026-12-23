@@ -4,8 +4,9 @@ import logging
 import pathlib
 import json
 import os
+from collections import Counter
 from dataclasses import dataclass
-from typing import List, Dict, Optional, Any, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, Signal, QTimer, Slot, QThread, Qt
 from PySide6.QtWidgets import (
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
 # 1. Блок: Измененные импорты
 # ==============================================================================
 from .gui.dialogs import SettingsDialog # <--- Добавляем импорт
+from .gui.dialogs.route_confirmation_dialog import RouteConfirmationDialog
 from .config_manager import ConfigManager, AppConfigModel
 from .theme_manager import ThemeManager
 
@@ -115,7 +117,7 @@ class AppController(QObject):
         self.scanner_worker: Optional[ScriptScannerWorker] = None
         self._node_id_to_select_after_scan: Optional[str] = None
 
-        self._copied_script_entry: Optional[ScriptSetEntryModel] = None
+        self._copied_script_entries: List[ScriptSetEntryModel] = []
         self.current_orchestrator: Optional[SetRunnerOrchestrator] = None
 
         self._app_state: AppState = AppState.IDLE
@@ -1207,31 +1209,55 @@ class AppController(QObject):
             self.config_manager.last_used_script_set = new_active_set_id or ""
         self.active_set_node_changed.emit(self.selected_set_node_model)
 
-    def duplicate_script_instance(self, set_id: str, instance_id: str):
-        entry_to_copy = self.set_manager.get_script_entry_by_instance_id(
-            set_id, instance_id
-        )
-        if not entry_to_copy:
+    @property
+    def copied_script_count(self) -> int:
+        return len(self._copied_script_entries)
+
+    def _is_instance_argument(self, entry: ScriptSetEntryModel, name: str) -> bool:
+        """При отсутствии паспорта допускаем точное совпадение ID, как при импорте."""
+        info = self.get_script_info_by_id(entry.id)
+        meta = (info.command_line_args_meta or {}).get(name) if info else None
+        return meta is None or meta.type == "instance"
+
+    def duplicate_script_instance(
+        self, set_id: str, instance_id: str, include_children: bool = False
+    ):
+        """Дублирует экземпляр или всю ветку, не меняя содержимое буфера."""
+        if self.is_busy():
             return
-        new_entry = entry_to_copy.create_copy()
-        if self.set_manager.add_script_entry_model_to_set(set_id, new_entry):
-            self._request_collection_view_update(new_entry.instance_id)
+        entries = self.set_manager.get_script_branch(set_id, instance_id, include_children)
+        if not entries:
+            return
+        copies = self.set_manager.clone_script_entries(entries, self._is_instance_argument)
+        if include_children:
+            inserted = self.set_manager.insert_script_branch(set_id, copies, after_id=instance_id)
+        else:
+            inserted = self.set_manager.add_script_entry_model_to_set(set_id, copies[0])
+        if inserted:
+            self._request_collection_view_update(copies[0].instance_id)
             self.collection_dirty_state_changed.emit(True)
 
-    def copy_script_instance_to_buffer(self, set_id: str, instance_id: str):
-        entry_to_copy = self.set_manager.get_script_entry_by_instance_id(
-            set_id, instance_id
-        )
-        if entry_to_copy:
-            self._copied_script_entry = entry_to_copy
+    def copy_script_instance_to_buffer(
+        self, set_id: str, instance_id: str, include_children: bool = False
+    ):
+        """Фиксирует содержимое на момент копирования, включая свёрнутые строки."""
+        entries = self.set_manager.get_script_branch(set_id, instance_id, include_children)
+        if entries:
+            self._copied_script_entries = [entry.model_copy(deep=True) for entry in entries]
             self.controller_state_updated.emit()
 
-    def paste_script_instance_from_buffer(self, target_set_id: str):
-        if not self._copied_script_entry:
+    def paste_script_instance_from_buffer(
+        self, target_set_id: str, after_id: Optional[str] = None
+    ):
+        """Вставляет независимую копию, оставляя исходный снимок в буфере."""
+        if self.is_busy() or not self._copied_script_entries:
             return
-        new_entry = self._copied_script_entry.create_copy()
-        if self.set_manager.add_script_entry_model_to_set(target_set_id, new_entry):
-            self._request_collection_view_update(new_entry.instance_id)
+        copies = self.set_manager.clone_script_entries(
+            self._copied_script_entries, self._is_instance_argument
+        )
+        if self.set_manager.insert_script_branch(target_set_id, copies, after_id):
+            self.set_active_script_set_node(target_set_id)
+            self._request_collection_view_update(copies[0].instance_id)
             self.collection_dirty_state_changed.emit(True)
 
     def add_script_to_active_set_node(self, script_id: str):
@@ -1265,30 +1291,115 @@ class AppController(QObject):
             self._request_collection_view_update(entry_model.instance_id)
             self.collection_dirty_state_changed.emit(True)
 
-    def remove_script_from_active_set_node(self, instance_id: str):
-        if not self.selected_set_node_id:
-            return
-        set_info = self.set_manager.get_set_node_by_id(self.selected_set_node_id)
-        entry_info = self.set_manager.get_script_entry_by_instance_id(
-            self.selected_set_node_id, instance_id
+    def _instance_display_name(self, entry: ScriptSetEntryModel) -> str:
+        if entry.name:
+            return entry.name
+        info = self.get_script_info_by_id(entry.id)
+        return info.name if info else entry.id
+
+    def _route_display_names(self, sets: Iterable[ScriptSetNodeModel]) -> Dict[str, str]:
+        """Добавляет ID к совпадающим названиям экземпляров в одноимённых пакетах."""
+        labels = {
+            entry.instance_id: (node.name, self._instance_display_name(entry))
+            for node in sets for entry in node.script_entries
+        }
+        counts = Counter(labels.values())
+        return {
+            instance_id: f"{name} ({instance_id})" if counts[package, name] > 1 else name
+            for instance_id, (package, name) in labels.items()
+        }
+
+    def _deletion_routing_warnings(
+        self, removed: List[ScriptSetEntryModel]
+    ) -> List[str]:
+        """Проверяет входящие ссылки из остающихся экземпляров во всех пакетах."""
+        sets = self.set_manager.get_all_script_sets()
+        labels = self._route_display_names(sets)
+        removed_ids = {entry.instance_id for entry in removed}
+        remaining = (
+            (entry, node)
+            for node in sets
+            for entry in node.script_entries if entry.instance_id not in removed_ids
         )
-        script_info = self.get_script_info_by_id(entry_info.id) if entry_info else None
-        parent_id = self.selected_set_node_id
-        if self.set_manager.remove_script_entry_from_set(
-            self.selected_set_node_id, instance_id
-        ):
-            script_name = script_info.name if script_info else instance_id
-            set_name = set_info.name if set_info else "..."
-            self.log_message_to_console.emit(
-                "runner_info",
-                self.locale_manager.get(
-                    "user_actions.script_removed_from_set",
-                    script_name=script_name,
-                    set_name=set_name,
-                ),
-            )
-            self._request_collection_view_update(parent_id)
-            self.collection_dirty_state_changed.emit(True)
+        warnings = []
+        for entry, node, arg_name, targets, unresolved in self._routing_arguments(remaining):
+            for target_id in dict.fromkeys(targets):
+                if target_id in removed_ids:
+                    warnings.append(self.locale_manager.get(
+                        "collection_widget.delete_entry.broken_link", package=node.name,
+                        script=labels[entry.instance_id], arg=f"--{arg_name}", target=labels[target_id],
+                    ))
+            if unresolved:
+                warnings.append(self.locale_manager.get(
+                    "collection_widget.unresolved_transition", package=node.name,
+                    script=labels[entry.instance_id], arg=f"--{arg_name}", value=unresolved,
+                ))
+        return warnings
+
+    def _confirm_script_deletion(
+        self, node: ScriptSetNodeModel, removed: List[ScriptSetEntryModel], has_children: bool
+    ) -> bool:
+        """Показывает состав удаления и последствия для переходов до изменения модели."""
+        key = "collection_widget.delete_entry"
+        branch = len(removed) > 1
+        action = "delete_branch" if branch else "delete_from_set"
+        title = "branch_title" if branch else "title"
+        prompt = "branch_text" if branch else "text"
+        summary = self.locale_manager.get(
+            f"{key}.{prompt}", script_name=self._instance_display_name(removed[0]), set_name=node.name
+        )
+        summary += "\n" + self.locale_manager.get(f"{key}.count", count=len(removed))
+        if has_children and not branch:
+            summary += "\n" + self.locale_manager.get(f"{key}.promote")
+        warnings = self._deletion_routing_warnings(removed)
+        if warnings:
+            summary += "\n\n" + self.locale_manager.get(f"{key}.warning")
+        question = "branch_question" if branch else "question"
+        dialog = RouteConfirmationDialog(
+            self.get_main_window(), title=self.locale_manager.get(f"{key}.{title}"),
+            summary=summary, issues=warnings, question=self.locale_manager.get(f"{key}.{question}"),
+            action=self.locale_manager.get(f"collection_widget.context_menu.{action}"),
+            cancel=self.locale_manager.get(f"{key}.cancel"), deleting=True,
+        )
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def remove_script_from_active_set_node(
+        self, instance_id: str, include_children: bool = False, set_id: Optional[str] = None
+    ) -> bool:
+        """Удаляет только те экземпляры, которые пользователь подтвердил в диалоге."""
+        if self.is_busy():
+            return False
+        set_id = set_id or self.selected_set_node_id
+        if not set_id:
+            return False
+        node = self.set_manager.get_set_node_by_id(set_id)
+        if not node:
+            return False
+        branch = self.set_manager.get_script_branch(node.id, instance_id)
+        if not branch or (include_children and len(branch) == 1):
+            return False
+        removed = branch if include_children else branch[:1]
+        if not self._confirm_script_deletion(node, removed, has_children=len(branch) > 1):
+            return False
+        if self.is_busy() or self.set_manager.get_set_node_by_id(node.id) is not node:
+            return False
+        if self.set_manager.get_script_branch(node.id, instance_id, include_children) != removed:
+            return False
+        if not self.set_manager.remove_script_entry_from_set(node.id, instance_id, include_children):
+            return False
+        for entry in removed:
+            self.script_run_statuses.pop(entry.instance_id, None)
+        log_key = "script_branch_removed" if include_children else "script_removed_from_set"
+        self.log_message_to_console.emit(
+            "runner_info",
+            self.locale_manager.get(
+                f"user_actions.{log_key}", script_name=self._instance_display_name(removed[0]),
+                set_name=node.name, count=len(removed),
+            ),
+        )
+        self._request_collection_view_update(node.id)
+        self.collection_dirty_state_changed.emit(True)
+        return True
 
     def change_instance_indent(self, instance_id: str, delta: int):
         """Меняет только визуальную вложенность в активном наборе."""
@@ -1298,25 +1409,115 @@ class AppController(QObject):
             self._request_collection_view_update(instance_id)
             self.collection_dirty_state_changed.emit(True)
 
-    def reorder_scripts_in_active_set_node(self, new_ordered_ids: List[str]):
-        if not self.selected_set_node_id:
-            return
-        if self.set_manager.reorder_script_entries_in_set(
-            self.selected_set_node_id, new_ordered_ids
-        ):
-            set_name = (
-                self.selected_set_node_model.name
-                if self.selected_set_node_model
-                else "..."
+    def _routing_arguments(
+        self, entries: Iterable[Tuple[ScriptSetEntryModel, ScriptSetNodeModel]]
+    ) -> Iterator[Tuple[ScriptSetEntryModel, ScriptSetNodeModel, str, List[str], str]]:
+        """Разбирает активные цели переходов по текущему контексту без изменения аргументов."""
+        snapshot = None
+        for entry, node in entries:
+            for name, arg in entry.command_line_args.items():
+                if not arg.enabled or not self._is_instance_argument(entry, name):
+                    continue
+                value = ",".join(arg.value) if isinstance(arg.value, list) else arg.value
+                if not isinstance(value, str) or not value:
+                    continue
+                if "{" in value:
+                    if snapshot is None:
+                        snapshot = {
+                            key: var.model_dump(mode="python")
+                            for key, var in self.set_manager.current_collection_model.context_data.items()
+                        }
+                    value = PySMContext._resolve_template_from_snapshot(value, snapshot)
+                targets = [part.strip() for part in value.split(",") if part.strip()]
+                unresolved = ""
+                if "{" in value:
+                    # Не считаем произвольный текст шаблоном перехода без подтверждения в паспорте.
+                    info = self.get_script_info_by_id(entry.id)
+                    if info and name in (info.command_line_args_meta or {}):
+                        unresolved = value
+                yield entry, node, name, targets, unresolved
+
+    def _branch_routing_changes(
+        self, source: ScriptSetNodeModel, destination: ScriptSetNodeModel,
+        branch: List[ScriptSetEntryModel],
+    ) -> List[str]:
+        """Находит входящие и исходящие переходы, для которых меняется пакет цели."""
+        moved = {entry.instance_id for entry in branch}
+        # В третьих пакетах переходы к этим экземплярам остаются внешними.
+        entries = {
+            entry.instance_id: (entry, node)
+            for node in (source, destination) for entry in node.script_entries
+        }
+        labels = self._route_display_names((source, destination))
+        changes = []
+        for entry, node, arg_name, targets, unresolved in self._routing_arguments(entries.values()):
+            if unresolved:
+                changes.append(self.locale_manager.get(
+                    "collection_widget.unresolved_transition", package=node.name,
+                    script=labels[entry.instance_id], arg=f"--{arg_name}", value=unresolved,
+                ))
+                continue
+            # Как в SetRunnerOrchestrator, несколько целей всегда означают GOSUB.
+            if len(targets) != 1 or targets[0] not in entries:
+                continue
+            target, target_set = entries[targets[0]]
+            if (entry.instance_id in moved) == (target.instance_id in moved):
+                continue
+            if node.id != target_set.id:
+                situation = "same_set"
+            elif entry.instance_id in moved:
+                situation = "target_stays"
+            else:
+                situation = "source_stays"
+            changes.append(self.locale_manager.get(
+                f"collection_widget.move_branch.{situation}",
+                script=labels[entry.instance_id], arg=f"--{arg_name}", target=labels[target.instance_id],
+                source=source.name, destination=destination.name,
+            ))
+        return changes
+
+    def _confirm_branch_move(self, source: str, destination: str, changes: List[str]) -> bool:
+        """Разрешает перенос только при явном подтверждении предупреждения."""
+        key = "collection_widget.move_branch"
+        dialog = RouteConfirmationDialog(
+            self.get_main_window(), title=self.locale_manager.get(f"{key}.title"),
+            summary=self.locale_manager.get(f"{key}.text", source=source, destination=destination),
+            issues=changes, question=self.locale_manager.get(f"{key}.question"),
+            action=self.locale_manager.get(f"{key}.move"), cancel=self.locale_manager.get(f"{key}.cancel"),
+        )
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def move_script_branch_in_active_set(
+        self, instance_id: str, parent_id: Optional[str], row: int,
+        target_set_id: Optional[str] = None,
+    ) -> bool:
+        """Проверяет переходы до перемещения и восстанавливает выделение корня ветки."""
+        if self.is_busy() or not self.selected_set_node_id:
+            return False
+        source = self.set_manager.get_set_node_by_id(self.selected_set_node_id)
+        target = source if target_set_id is None else self.set_manager.get_set_node_by_id(target_set_id)
+        if not source or not target:
+            return False
+        if source is not target:
+            branch = self.set_manager.get_script_branch(source.id, instance_id)
+            if not branch:
+                return False
+            changes = self._branch_routing_changes(source, target, branch)
+            if changes and not self._confirm_branch_move(source.name, target.name, changes):
+                return False
+        if not self.set_manager.move_script_branch(source.id, instance_id, parent_id, row, target.id):
+            return False
+        self.set_active_script_set_node(target.id)
+        if source is target:
+            message = self.locale_manager.get("user_actions.script_reordered", set_name=target.name)
+        else:
+            message = self.locale_manager.get(
+                "user_actions.script_branch_moved", source=source.name, destination=target.name
             )
-            self.log_message_to_console.emit(
-                "runner_info",
-                self.locale_manager.get(
-                    "user_actions.script_reordered", set_name=set_name
-                ),
-            )
-            self._request_collection_view_update(self.selected_set_node_id)
-            self.collection_dirty_state_changed.emit(True)
+        self.log_message_to_console.emit("runner_info", message)
+        self._request_collection_view_update(instance_id)
+        self.collection_dirty_state_changed.emit(True)
+        return True
 
     def update_script_instance_in_active_set_node(
         self, updated_entry: ScriptSetEntryModel

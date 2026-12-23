@@ -2,6 +2,7 @@
 
 import logging
 import re
+from functools import partial
 from typing import List, Optional, Dict, Union, TYPE_CHECKING, Set, Tuple
 
 from PySide6.QtCore import Qt, QSize, Slot, QModelIndex, QMimeData, QEvent
@@ -99,8 +100,12 @@ class CollectionModel(QStandardItemModel):
                         temp_parent = temp_parent.parent()
                 return True
         elif isinstance(source_data, ScriptSetEntryModel):
-            source_set = _containing_set_item(self.dragged_item)
-            return source_set is not None and source_set == _containing_set_item(target_item)
+            while target_item is not None:
+                if target_item == self.dragged_item:
+                    return False
+                if isinstance(target_item.data(Qt.ItemDataRole.UserRole), ScriptSetNodeModel):
+                    return True
+                target_item = target_item.parent()
         return False
 
 
@@ -755,10 +760,10 @@ class ScriptCollectionWidget(QWidget):
 
         if isinstance(item_data, ScriptSetNodeModel):
             menu.addSeparator()
-            action_paste = QAction(self.locale_manager.get("collection_widget.context_menu.paste_instance"), self)
-            action_paste.setEnabled(self.controller._copied_script_entry is not None)
+            paste_key = "paste_branch" if self.controller.copied_script_count > 1 else "paste_instance"
+            action_paste = menu.addAction(self.locale_manager.get(f"collection_widget.context_menu.{paste_key}"))
+            action_paste.setEnabled(self.controller.copied_script_count > 0)
             action_paste.triggered.connect(lambda: self.controller.paste_script_instance_from_buffer(item_data.id))
-            menu.addAction(action_paste)
 
         if item_data and isinstance(item_data, (SetFolderNodeModel, ScriptSetNodeModel)):
             menu.addSeparator()
@@ -821,16 +826,33 @@ class ScriptCollectionWidget(QWidget):
             action_params.triggered.connect(lambda: self._show_script_instance_properties_dialog(entry_data_copy))
             menu.addAction(action_params)
             menu.addSeparator()
-            action_copy = QAction(self.locale_manager.get("collection_widget.context_menu.copy_instance"), self)
-            action_duplicate = QAction(self.locale_manager.get("collection_widget.context_menu.duplicate_instance"), self)
-            action_delete_entry = QAction(self.locale_manager.get("collection_widget.context_menu.delete_from_set"), self)
             instance_id = item_data.instance_id
-            action_copy.triggered.connect(lambda: self.controller.copy_script_instance_to_buffer(parent_set_id, instance_id))
-            action_duplicate.triggered.connect(lambda: self.controller.duplicate_script_instance(parent_set_id, instance_id))
-            action_delete_entry.triggered.connect(lambda: self._delete_entry_action(item_data))
-            menu.addAction(action_copy)
-            menu.addAction(action_duplicate)
-            menu.addAction(action_delete_entry)
+            copy = self.controller.copy_script_instance_to_buffer
+            duplicate = self.controller.duplicate_script_instance
+            for key, handler, include_children in (
+                ("copy_instance", copy, False),
+                ("copy_branch", copy, True),
+                ("duplicate_instance", duplicate, False),
+                ("duplicate_branch", duplicate, True),
+            ):
+                if include_children and not item.hasChildren():
+                    continue
+                action = menu.addAction(self.locale_manager.get(f"collection_widget.context_menu.{key}"))
+                action.triggered.connect(partial(handler, parent_set_id, instance_id, include_children))
+            paste_after = menu.addAction(self.locale_manager.get("collection_widget.context_menu.paste_after"))
+            paste_after.setEnabled(self.controller.copied_script_count > 0)
+            paste_after.triggered.connect(
+                lambda: self.controller.paste_script_instance_from_buffer(parent_set_id, after_id=instance_id)
+            )
+            menu.addSeparator()
+            for key, include_children in (("delete_from_set", False), ("delete_branch", True)):
+                if include_children and not item.hasChildren():
+                    continue
+                action = menu.addAction(self.locale_manager.get(f"collection_widget.context_menu.{key}"))
+                action.triggered.connect(partial(
+                    self.controller.remove_script_from_active_set_node,
+                    instance_id, include_children, parent_set_id,
+                ))
 
         menu.exec(self.collection_tree_view.viewport().mapToGlobal(position))
 
@@ -853,17 +875,6 @@ class ScriptCollectionWidget(QWidget):
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
             self.controller.delete_node_from_collection(node_data.id)
-
-    def _delete_entry_action(self, entry_data: ScriptSetEntryModel):
-        if not self.controller.selected_set_node_id: return
-        script_info = self.controller.get_script_info_by_id(entry_data.id)
-        script_name = script_info.name if script_info else entry_data.id
-        set_name = self.controller.selected_set_node_model.name if self.controller.selected_set_node_model else ""
-        reply = QMessageBox.question(self, self.locale_manager.get("collection_widget.delete_entry.title"),
-                                     self.locale_manager.get("collection_widget.delete_entry.text", script_name=script_name, set_name=set_name),
-                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-        if reply == QMessageBox.StandardButton.Yes:
-            self.controller.remove_script_from_active_set_node(entry_data.instance_id)
 
     # --- НАЧАЛО ИЗМЕНЕНИЙ ---
     @Slot(str, ScriptSetEntryModel)
@@ -932,20 +943,6 @@ class ScriptCollectionWidget(QWidget):
         # --- КОНЕЦ ИЗМЕНЕНИЙ ВНУТРИ БЛОКА ---        
         
 
-    @staticmethod
-    def _flat_drop_row(parent: QStandardItem, row: int, ids: List[str]) -> int:
-        """Находит позицию вставки в списке, включая скрытые строки свёрнутых веток."""
-        if 0 <= row < parent.rowCount():
-            following = parent.child(row)
-            return ids.index(following.data(Qt.ItemDataRole.UserRole).instance_id)
-        # Конец ветки находится перед следующим соседом одного из её предков.
-        while isinstance(parent.data(Qt.ItemDataRole.UserRole), ScriptSetEntryModel):
-            following = parent.parent().child(parent.row() + 1)
-            if following is not None:
-                return ids.index(following.data(Qt.ItemDataRole.UserRole).instance_id)
-            parent = parent.parent()
-        return len(ids)
-
     def _custom_drop_mime_data(self, data: QMimeData, action: Qt.DropAction, row: int, column: int, parent_index: QModelIndex) -> bool:
         if not self.collection_model.canDropMimeData(data, action, row, column, parent_index): return False
         source_item = self.collection_model.dragged_item
@@ -958,19 +955,15 @@ class ScriptCollectionWidget(QWidget):
             self.controller.move_node_in_collection(source_data.id, new_parent_id, row)
             return True
         elif isinstance(source_data, ScriptSetEntryModel):
-            target_item = self.collection_model.itemFromIndex(parent_index)
-            set_node_data = _containing_set_item(source_item).data(Qt.ItemDataRole.UserRole)
-            current_ids = [entry.instance_id for entry in set_node_data.script_entries]
-            dragged_id = source_data.instance_id
-            target_row = self._flat_drop_row(target_item, row, current_ids)
-            if current_ids.index(dragged_id) < target_row:
-                target_row -= 1
-            if current_ids[target_row] == dragged_id:
+            parent = parent_index.data(Qt.ItemDataRole.UserRole)
+            parent_id = parent.instance_id if isinstance(parent, ScriptSetEntryModel) else None
+            target_set = _containing_set_item(self.collection_model.itemFromIndex(parent_index))
+            if target_set is None:
                 return False
-            current_ids.remove(dragged_id)
-            current_ids.insert(target_row, dragged_id)
-            self.controller.reorder_scripts_in_active_set_node(current_ids)
-            return True
+            return self.controller.move_script_branch_in_active_set(
+                source_data.instance_id, parent_id, row,
+                target_set_id=target_set.data(Qt.ItemDataRole.UserRole).id,
+            )
         return False
         
     # ==============================================================================
