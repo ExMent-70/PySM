@@ -42,7 +42,7 @@ class ProviderTests(unittest.TestCase):
                 session.get_outputs.return_value = [SimpleNamespace(name="last_hidden_state")]
                 with patch.dict(os.environ, {}, clear=True), patch.object(
                     onnx_manager.ort, "get_available_providers",
-                    return_value=["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+                    return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]
                 ), patch.object(onnx_manager.ort, "InferenceSession", return_value=session) as factory, \
                      self.assertLogs(model_loader.logger, level="DEBUG") as logs:
                     model = self.create_model(backend, root, {})
@@ -62,13 +62,31 @@ class ProviderTests(unittest.TestCase):
                 session.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
                 session.get_inputs.return_value = [SimpleNamespace(name="input")]
                 session.get_outputs.return_value = [SimpleNamespace(name="last_hidden_state")]
-                with patch.dict(os.environ, {"PYSM_TENSORRT_READY": "1"}), patch.object(
+                with patch.dict(os.environ, {}, clear=True), patch.object(
                     onnx_manager.ort, "get_available_providers",
                     return_value=["TensorrtExecutionProvider", "CUDAExecutionProvider"]
                 ), patch.object(onnx_manager.ort, "InferenceSession", return_value=session), \
                      self.assertLogs(level="INFO") as logs:
                     model = self.create_model(backend, root, {"tensorRT_cache_path": temp})
                 self.assertTrue(any("TensorRT не активировался" in line for line in logs.output))
+                model.shutdown()
+
+    def test_auto_uses_available_tensorrt_without_marker_for_both_backends(self):
+        for backend in ("clip", "siglip2"):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "model.onnx").touch()
+                session = MagicMock()
+                session.get_providers.return_value = ["TensorrtExecutionProvider", "CUDAExecutionProvider"]
+                session.get_inputs.return_value = [SimpleNamespace(name="input")]
+                session.get_outputs.return_value = [SimpleNamespace(name="last_hidden_state")]
+                with patch.dict(os.environ, {}, clear=True), patch.object(
+                    onnx_manager.ort, "get_available_providers",
+                    return_value=["TensorrtExecutionProvider", "CUDAExecutionProvider"]
+                ), patch.object(onnx_manager.ort, "InferenceSession", return_value=session) as factory:
+                    model = self.create_model(backend, root, {"tensorRT_cache_path": temp})
+                self.assertEqual(factory.call_args.kwargs["providers"],
+                                 ["TensorrtExecutionProvider", "CUDAExecutionProvider"])
                 model.shutdown()
 
     def test_tensorrt_priority_and_cuda_fallback_are_distinct(self):

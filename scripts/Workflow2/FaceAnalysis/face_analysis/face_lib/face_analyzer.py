@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
-import onnxruntime as face_analyzer_ort
 #import datetime
 from insightface.app import FaceAnalysis
 from insightface.model_zoo import model_zoo
@@ -18,7 +17,7 @@ from insightface.utils.storage import ensure_available
 
 
 from .config_loader import ConfigManager
-from _common.onnx_manager import ONNXModelManager, suppress_output
+from _common.onnx_manager import CPU, CUDA, TRT, ONNXModelManager, provider_attempts, suppress_output
 from _common.provider_profile import InferenceProfiler, log_active_providers
 from .attribute_analyzer import AttributeAnalyzer
 from .coordinate_transformer import CoordinateTransformer
@@ -74,9 +73,13 @@ class FaceAnalyzer:
             logger.info("Сохранение отладочных изображений с ключевыми точками ВКЛЮЧЕНО.")
 
     def _validate_gpu_runtime(self) -> None:
-        """Reject CPU-only or ambiguous ONNX Runtime installations."""
+        """Проверяет пакеты ONNX Runtime при выборе GPU."""
         provider_name = self.onnx_manager.provider_name
-        gpu_providers = {"CUDAExecutionProvider", "TensorrtExecutionProvider"}
+        gpu_providers = {CUDA, TRT}
+
+        if provider_name == CPU:
+            logger.warning("GPU-провайдеры недоступны или не выбраны; используется CPU.")
+            return
 
         try:
             gpu_runtime_version = metadata.version("onnxruntime-gpu")
@@ -140,9 +143,7 @@ class FaceAnalyzer:
 
         try:
             explicit = bool(self.config_manager.get('provider.provider_name', ''))
-            cuda_available = "CUDAExecutionProvider" in face_analyzer_ort.get_available_providers()
-            can_retry_cuda = provider_name == "TensorrtExecutionProvider" and not explicit and cuda_available
-            device_id = str(self.config_manager.get('provider.device_id', 0))
+            attempts = provider_attempts(provider_name, provider_options, explicit=explicit)
 
             def create_app(providers, options):
                 original_session = model_zoo.PickableInferenceSession
@@ -162,7 +163,8 @@ class FaceAnalyzer:
                     with patch.object(model_zoo, "PickableInferenceSession", profiled_session), suppress_output():
                         instance = FaceAnalysis(name=model_name, root=model_root,
                                                 providers=providers, provider_options=options)
-                        instance.prepare(ctx_id=0, det_thresh=self.det_thresh,
+                        instance.prepare(ctx_id=-1 if providers[0] == CPU else 0,
+                                         det_thresh=self.det_thresh,
                                          det_size=self.INSIGHTFACE_DETECTOR_SIZE)
                 except Exception:
                     for session, profiler in profiles.values():
@@ -172,19 +174,6 @@ class FaceAnalyzer:
                     profiler.finish(session)
                 self._insight_profiles = profiles
                 return instance
-
-            providers = [provider_name]
-            options = list(provider_options)
-            if provider_name == "TensorrtExecutionProvider" and cuda_available:
-                providers.append("CUDAExecutionProvider")
-                options.append({"device_id": device_id})
-            try:
-                app = create_app(providers, options)
-            except Exception:
-                if not can_retry_cuda:
-                    raise
-                logger.debug("Не удалось создать сессии InsightFace с TensorRT; повторная попытка с CUDA.")
-                app = create_app(["CUDAExecutionProvider"], [{"device_id": device_id}])
 
             def get_sessions(instance):
                 if not instance.models:
@@ -197,37 +186,46 @@ class FaceAnalyzer:
                     sessions[name] = session.get_providers()
                 return sessions
 
-            sessions = get_sessions(app)
-            if can_retry_cuda and any(not ({"TensorrtExecutionProvider", "CUDAExecutionProvider"} & set(active))
-                                      for active in sessions.values()):
-                logger.debug("TensorRT и CUDA не активировались; повторная загрузка InsightFace с CUDA.")
-                del app
-                for old_session, profiler in self._insight_profiles.values():
-                    profiler.finish(old_session)
-                self._insight_profiles.clear()
-                old_session = None
+            for index, (providers, options) in enumerate(attempts):
+                app = None
+                try:
+                    app = create_app(providers, options)
+                    sessions = get_sessions(app)
+                    acceptable = set(providers[:1] if explicit else providers)
+                    if any(acceptable.isdisjoint(active) for active in sessions.values()):
+                        raise FaceAnalyzerInitError(
+                            f"Провайдер ONNX {providers[0]} не активировался. Провайдеры сессий: {sessions}."
+                        )
+                    break
+                except Exception as exc:
+                    del app
+                    for old_session, profiler in self._insight_profiles.values():
+                        profiler.finish(old_session)
+                    self._insight_profiles.clear()
+                    old_session = None
+                    if index == len(attempts) - 1:
+                        raise
+                    logger.debug("Не удалось загрузить InsightFace с %s: %s", providers[0], exc)
+                # Выйти из блока except до сборки мусора, чтобы освободить traceback и сессии.
                 gc.collect()
-                app = create_app(["CUDAExecutionProvider"], [{"device_id": device_id}])
-                sessions = get_sessions(app)
 
-            fallback_names = []
-            for name, active in sessions.items():
-                if provider_name not in active:
-                    if can_retry_cuda and "CUDAExecutionProvider" in active:
-                        fallback_names.append(name)
-                    else:
-                        raise FaceAnalyzerInitError(f"ONNX provider {provider_name} не активировался для {name}; провайдеры сессии: {active}.")
-                logger.debug("InsightFace %s: активные провайдеры сессии: %s", name, ", ".join(active))
-
-            if can_retry_cuda and all("TensorrtExecutionProvider" not in active for active in sessions.values()):
-                self.onnx_manager.provider_name = "CUDAExecutionProvider"
-                self.onnx_manager.provider_options = [{"device_id": device_id}]
-            if fallback_names:
-                if len(fallback_names) == len(sessions):
-                    logger.warning("TensorRT не активировался; модели InsightFace используют CUDA provider.")
+            fallback_count = sum(provider_name not in active for active in sessions.values())
+            if fallback_count == len(sessions):
+                # Для атрибутов используем тот же провайдер, что и для всех моделей InsightFace.
+                if providers[0] == CPU:
+                    logger.warning("GPU-провайдеры не активировались. Модели InsightFace используют CPU.")
                 else:
-                    logger.warning("TensorRT не активировался для %d из %d моделей InsightFace; для них активен CUDA provider.",
-                                   len(fallback_names), len(sessions))
+                    logger.warning("TensorRT не активировался. Модели InsightFace используют CUDA.")
+                self.onnx_manager.provider_name = providers[-1]
+                self.onnx_manager.provider_options = [options[-1]]
+                self.onnx_manager.trt_cache_path = None
+            elif fallback_count:
+                logger.warning(
+                    "TensorRT не активировался для %d из %d моделей InsightFace. Они используют CUDA.",
+                    fallback_count, len(sessions),
+                )
+            for name, active in sessions.items():
+                logger.debug("InsightFace %s: активные провайдеры сессии: %s", name, ", ".join(active))
             logger.debug("InsightFace создан; провайдеры сессий проверены.")
             return app
         except Exception as e:

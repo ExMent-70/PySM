@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import onnxruntime as ort
 
 
 FACE_ANALYSIS_DIR = Path(__file__).resolve().parents[1]
@@ -27,18 +28,54 @@ class _Config:
 
 
 class FaceAnalyzerCompatibilityTests(unittest.TestCase):
-    def test_cpu_provider_is_rejected_even_when_gpu_package_is_installed(self):
+    def test_cpu_provider_is_allowed(self):
         analyzer = FaceAnalyzer.__new__(FaceAnalyzer)
         analyzer.onnx_manager = SimpleNamespace(provider_name="CPUExecutionProvider")
-        missing_cpu_dist = face_analyzer_module.metadata.PackageNotFoundError("onnxruntime")
+        with self.assertLogs(face_analyzer_module.logger, level="WARNING") as logs:
+            analyzer._validate_gpu_runtime()
+        self.assertTrue(any("CPU" in line for line in logs.output))
 
-        with patch.object(
-            face_analyzer_module.metadata,
-            "version",
-            side_effect=["1.27.0", missing_cpu_dist],
-        ):
-            with self.assertRaisesRegex(FaceAnalyzerInitError, "GPU-провайдер"):
-                analyzer._validate_gpu_runtime()
+    def test_automatic_fallback_to_cpu_when_gpu_is_not_active(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "models" / "buffalo_l").mkdir(parents=True)
+            analyzer = FaceAnalyzer.__new__(FaceAnalyzer)
+            analyzer.det_thresh = 0.5
+            analyzer.onnx_manager = SimpleNamespace(provider_name="CUDAExecutionProvider", provider_options=[{}])
+            analyzer.config_manager = _Config({"paths.model_root": str(root), "model.name": "buffalo_l"})
+            first, second = MagicMock(), MagicMock()
+            for app in (first, second):
+                app.models = {"detection": SimpleNamespace(session=MagicMock())}
+                app.models["detection"].session.get_providers.return_value = ["CPUExecutionProvider"]
+            with patch.object(face_analyzer_module, "FaceAnalysis", side_effect=[first, second]) as factory, patch.object(
+                ort, "get_available_providers",
+                return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]
+            ), self.assertLogs(face_analyzer_module.logger, level="WARNING") as logs:
+                result = analyzer._initialize_insightface()
+            self.assertIs(result, second)
+            self.assertEqual(factory.call_args.kwargs["providers"], ["CPUExecutionProvider"])
+            self.assertEqual(second.prepare.call_args.kwargs["ctx_id"], -1)
+            self.assertEqual(analyzer.onnx_manager.provider_name, "CPUExecutionProvider")
+            self.assertTrue(any("используют CPU" in line for line in logs.output))
+
+    def test_automatic_tensorrt_then_cuda_failure_uses_cpu(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "models" / "buffalo_l").mkdir(parents=True)
+            analyzer = FaceAnalyzer.__new__(FaceAnalyzer)
+            analyzer.det_thresh = 0.5
+            analyzer.onnx_manager = SimpleNamespace(provider_name="TensorrtExecutionProvider", provider_options=[{}])
+            analyzer.config_manager = _Config({"paths.model_root": str(root), "model.name": "buffalo_l"})
+            cpu = MagicMock()
+            cpu.models = {"detection": SimpleNamespace(session=MagicMock())}
+            cpu.models["detection"].session.get_providers.return_value = ["CPUExecutionProvider"]
+            with patch.object(face_analyzer_module, "FaceAnalysis", side_effect=[RuntimeError("TRT"), RuntimeError("CUDA"), cpu]), patch.object(
+                ort, "get_available_providers",
+                return_value=["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+            ), self.assertLogs(face_analyzer_module.logger, level="WARNING"):
+                result = analyzer._initialize_insightface()
+            self.assertIs(result, cpu)
+            self.assertEqual(analyzer.onnx_manager.provider_name, "CPUExecutionProvider")
 
     def test_insightface_detector_size_stays_640(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -60,7 +97,7 @@ class FaceAnalyzerCompatibilityTests(unittest.TestCase):
             app.models = {"detection": SimpleNamespace(session=MagicMock())}
             app.models["detection"].session.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
             with patch.object(face_analyzer_module, "FaceAnalysis", return_value=app), patch.object(
-                face_analyzer_module.face_analyzer_ort, "get_available_providers", return_value=["CUDAExecutionProvider"]
+                ort, "get_available_providers", return_value=["CUDAExecutionProvider"]
             ):
                 result = analyzer._initialize_insightface()
 
@@ -88,7 +125,7 @@ class FaceAnalyzerCompatibilityTests(unittest.TestCase):
             first.models["detection"].session.get_providers.return_value = ["CPUExecutionProvider"]
             second.models["detection"].session.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
             with patch.object(face_analyzer_module, "FaceAnalysis", side_effect=[first, second]) as factory, patch.object(
-                face_analyzer_module.face_analyzer_ort, "get_available_providers",
+                ort, "get_available_providers",
                 return_value=["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
             ), self.assertLogs(face_analyzer_module.logger, level="INFO") as logs:
                 result = analyzer._initialize_insightface()
@@ -117,14 +154,14 @@ class FaceAnalyzerCompatibilityTests(unittest.TestCase):
             cuda_session.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
             app.models = {"detection": SimpleNamespace(session=trt_session), "recognition": SimpleNamespace(session=cuda_session)}
             with patch.object(face_analyzer_module, "FaceAnalysis", return_value=app), patch.object(
-                face_analyzer_module.face_analyzer_ort, "get_available_providers",
+                ort, "get_available_providers",
                 return_value=["TensorrtExecutionProvider", "CUDAExecutionProvider"]
             ), self.assertLogs(face_analyzer_module.logger, level="INFO") as logs:
                 analyzer._initialize_insightface()
             self.assertTrue(any("для 1 из 2 моделей" in line for line in logs.output))
             self.assertEqual(len(logs.output), 1)
 
-    def test_cpu_only_insightface_session_is_rejected(self):
+    def test_cpu_session_is_rejected_when_cpu_was_not_listed(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             (root / "models" / "buffalo_l").mkdir(parents=True)
@@ -136,9 +173,52 @@ class FaceAnalyzerCompatibilityTests(unittest.TestCase):
             app.models = {"detection": SimpleNamespace(session=MagicMock())}
             app.models["detection"].session.get_providers.return_value = ["CPUExecutionProvider"]
             with patch.object(face_analyzer_module, "FaceAnalysis", return_value=app), patch.object(
-                face_analyzer_module.face_analyzer_ort, "get_available_providers", return_value=["CUDAExecutionProvider"]
+                ort, "get_available_providers", return_value=["CUDAExecutionProvider"]
             ), self.assertRaisesRegex(FaceAnalyzerInitError, "не активировался"):
                 analyzer._initialize_insightface()
+
+    def test_explicit_tensorrt_requires_activation_even_if_cuda_is_registered(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "models" / "buffalo_l").mkdir(parents=True)
+            analyzer = FaceAnalyzer.__new__(FaceAnalyzer)
+            analyzer.det_thresh = 0.5
+            analyzer.onnx_manager = SimpleNamespace(
+                provider_name="TensorrtExecutionProvider", provider_options=[{"device_id": "2"}]
+            )
+            analyzer.config_manager = _Config({
+                "paths.model_root": str(root), "model.name": "buffalo_l",
+                "provider.provider_name": "TensorrtExecutionProvider",
+            })
+            app = MagicMock()
+            app.models = {"detection": SimpleNamespace(session=MagicMock())}
+            app.models["detection"].session.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            with patch.object(face_analyzer_module, "FaceAnalysis", return_value=app) as factory, patch.object(
+                ort, "get_available_providers",
+                return_value=["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"],
+            ), self.assertRaisesRegex(FaceAnalyzerInitError, "не активировался"):
+                analyzer._initialize_insightface()
+            factory.assert_called_once()
+            self.assertEqual(factory.call_args.kwargs["provider_options"][1], {"device_id": "2"})
+
+    def test_explicit_cuda_does_not_fall_back_to_cpu(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "models" / "buffalo_l").mkdir(parents=True)
+            analyzer = FaceAnalyzer.__new__(FaceAnalyzer)
+            analyzer.det_thresh = 0.5
+            analyzer.onnx_manager = SimpleNamespace(provider_name="CUDAExecutionProvider", provider_options=[{}])
+            analyzer.config_manager = _Config({"paths.model_root": str(root), "model.name": "buffalo_l",
+                                               "provider.provider_name": "CUDAExecutionProvider"})
+            app = MagicMock()
+            app.models = {"detection": SimpleNamespace(session=MagicMock())}
+            app.models["detection"].session.get_providers.return_value = ["CPUExecutionProvider"]
+            with patch.object(face_analyzer_module, "FaceAnalysis", return_value=app) as factory, patch.object(
+                ort, "get_available_providers",
+                return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]
+            ), self.assertRaisesRegex(FaceAnalyzerInitError, "не активировался"):
+                analyzer._initialize_insightface()
+            self.assertEqual(factory.call_count, 1)
 
     def test_source_image_is_prepared_on_1280_canvas(self):
         analyzer = FaceAnalyzer.__new__(FaceAnalyzer)

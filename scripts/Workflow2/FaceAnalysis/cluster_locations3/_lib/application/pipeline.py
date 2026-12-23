@@ -111,7 +111,7 @@ def run_pipeline(
         or any(v <= 0 for v in config.model_params.input_size)
     ):
         raise PipelineError("input_size must contain two positive integers")
-    logger.info("<b>КЛАСТЕРИЗАЦИЯ ФОТОГРАФИЙ ПО ЛОКАЦИЯМ</b><br>")
+
     input_dir = data_dir / "JPG"
     if not input_dir.exists():
         #raise RuntimeError(f"{icon_error} Папка не найдена: {input_dir}")

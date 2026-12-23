@@ -1,11 +1,12 @@
-# _common/onnx_manager.py
+"""Выбор провайдера и повторное использование ONNX-сессий моделей."""
+
 import logging
 import threading
 import time
 import sys
 import os
 import gc
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple, List
 import onnxruntime as ort
@@ -22,18 +23,26 @@ from .status_icons import (
 
 logger = logging.getLogger(__name__)
 
+TRT = "TensorrtExecutionProvider"
+CUDA = "CUDAExecutionProvider"
+CPU = "CPUExecutionProvider"
+PROVIDER_PRIORITY = (TRT, CUDA, CPU)
+
+
 @contextmanager
 def suppress_output():
     """
     Контекстный менеджер для подавления вывода stdout и stderr.
     Глушит как Python print(), так и C++ printf() (важно для TensorRT/ONNX).
     """
-    # Открываем "черную дыру" для данных
-    with open(os.devnull, "w") as devnull:
-        # Сохраняем оригинальные файловые дескрипторы
+    # Некоторые консоли перенаправляют вывод в поток без файлового дескриптора.
+    try:
         old_stdout_fd = sys.stdout.fileno()
         old_stderr_fd = sys.stderr.fileno()
-        
+    except (AttributeError, OSError, ValueError):
+        yield
+        return
+    with open(os.devnull, "w") as devnull:
         # Делаем дубликаты оригинальных дескрипторов, чтобы потом восстановить
         saved_stdout_fd = os.dup(old_stdout_fd)
         saved_stderr_fd = os.dup(old_stderr_fd)
@@ -54,57 +63,64 @@ def suppress_output():
             os.close(saved_stdout_fd)
             os.close(saved_stderr_fd)
 
+
 def get_best_provider(provider_config: Dict[str, Any]) -> Tuple[str, List[Dict], Optional[Path]]:
+    """Выбирает первого кандидата. Активация проверяется при загрузке модели."""
     try:
-        available_providers = ort.get_available_providers()
-        logger.debug(f"Доступные провайдеры ONNX: {available_providers}")
-    except Exception as e:
-        raise RuntimeError(f"Не удалось получить список провайдеров ONNX: {e}") from e
+        available = ort.get_available_providers()
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось получить список провайдеров ONNX: {exc}") from exc
 
-    preferred_provider = provider_config.get("provider_name")
-    selected_provider = "CPUExecutionProvider"
-    if preferred_provider and preferred_provider not in available_providers:
-        raise RuntimeError(f"Запрошенный ONNX provider {preferred_provider} недоступен: {available_providers}")
-    if preferred_provider and preferred_provider in available_providers:
-        selected_provider = preferred_provider
-        logger.debug(f"Запрошен провайдер ONNX: <b>{selected_provider}</b>")
-    else:
-        priority_order = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        if os.environ.get("PYSM_TENSORRT_READY") == "1":
-            priority_order.insert(0, "TensorrtExecutionProvider")
-        selected_provider = next((p for p in priority_order if p in available_providers), "CPUExecutionProvider")
-        logger.debug(f"Предварительно выбран провайдер ONNX: <b>{selected_provider}</b>")
+    logger.info("Доступные провайдеры ONNX Runtime: <b>%s</b>", ", ".join(available) or "нет")
+    preferred = provider_config.get("provider_name")
+    if preferred and preferred not in available:
+        raise RuntimeError(f"Запрошенный провайдер ONNX {preferred} недоступен: {available}")
 
-    provider_options = []
-    trt_cache_path: Optional[Path] = None
+    candidates = [preferred] if preferred else [name for name in PROVIDER_PRIORITY if name in available]
+    if not candidates:
+        raise RuntimeError("ONNX Runtime не сообщил ни одного поддерживаемого провайдера.")
 
-    if selected_provider == "TensorrtExecutionProvider":
-        cache_str = provider_config.get("tensorRT_cache_path", "TensorRT_cache")
-        trt_cache_path = Path(cache_str).resolve()
+    device_id = str(provider_config.get("device_id", 0))
+    if candidates[0] == TRT:
+        cache = Path(provider_config.get("tensorRT_cache_path", "TensorRT_cache"))
         try:
-            trt_cache_path.mkdir(parents=True, exist_ok=True)
-            options = {
-                "device_id": str(provider_config.get("device_id", 0)),
+            cache = cache.resolve()
+            cache.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            if len(candidates) == 1:
+                raise RuntimeError(f"Не удалось создать кэш TensorRT ({cache}): {exc}") from exc
+            candidates.pop(0)
+            logger.warning("Не удалось подготовить кэш TensorRT (%s). Пробуем %s.", exc, candidates[0])
+        else:
+            return TRT, [{
+                "device_id": device_id,
                 "trt_engine_cache_enable": True,
-                "trt_engine_cache_path": str(trt_cache_path),
-            }
-            provider_options.append(options)
-            logger.debug(f"Опции TensorRT: {options}")
-        except OSError as e:
-            raise RuntimeError(f"Не удалось создать кэш TensorRT ({trt_cache_path}): {e}") from e
-    
-    elif selected_provider == "CUDAExecutionProvider":
-        options = {"device_id": str(provider_config.get("device_id", 0))}
-        provider_options.append(options)
-    else:
-        provider_options.append({})
+                "trt_engine_cache_path": str(cache),
+            }], cache
 
-    return selected_provider, provider_options, trt_cache_path
+    options = {"device_id": device_id} if candidates[0] == CUDA else {}
+    return candidates[0], [options], None
+
+
+def provider_attempts(name: str, options: List[Dict], *, explicit: bool) -> List[Tuple[List[str], List[Dict]]]:
+    """Составляет общий порядок попыток для ONNX Runtime и InsightFace."""
+    available = ort.get_available_providers()
+    cuda_options = {"device_id": options[0].get("device_id", "0")}
+    attempts = [([name], list(options))]
+    if name == TRT and CUDA in available:
+        # CUDA обслуживает операции, которые TensorRT не поддерживает.
+        attempts[0] = ([TRT, CUDA], [options[0], cuda_options])
+        if not explicit:
+            attempts.append(([CUDA], [cuda_options]))
+    if not explicit and name != CPU and CPU in available:
+        attempts.append(([CPU], [{}]))
+    return attempts
 
 
 class ONNXModelManager:
+    """Загружает модель один раз и проверяет провайдеры созданной сессии."""
+
     def __init__(self, provider_config: Dict[str, Any]):
-        self._first_session = True
         self._sessions: Dict[Path, ort.InferenceSession] = {}
         self._lock = threading.Lock()
         self._explicit_provider = bool(provider_config.get("provider_name"))
@@ -124,19 +140,17 @@ class ONNXModelManager:
             return ""
 
     def get_session(self, model_path: Path, *, session_options=None) -> Optional[ort.InferenceSession]:
-        if self._first_session:
-            self._first_session = False
+        """Возвращает проверенную сессию или None, если модель не удалось загрузить."""
 
         resolved_path = model_path.resolve()
-        if resolved_path in self._sessions: return self._sessions[resolved_path]
-
         with self._lock:
-            if resolved_path in self._sessions: return self._sessions[resolved_path]
+            if resolved_path in self._sessions:
+                return self._sessions[resolved_path]
             if not resolved_path.is_file():
                 logger.error(f"Файл модели не найден: {resolved_path}")
                 return None
             
-            is_trt = self.provider_name == "TensorrtExecutionProvider"
+            is_trt = self.provider_name == TRT
             logger.debug(f"Загрузка модели: <i>{resolved_path.name}</i> ({self.provider_name})")
             
             try:
@@ -146,38 +160,38 @@ class ONNXModelManager:
                 sess_options = session_options if session_options is not None else ort.SessionOptions()
                 sess_options.log_severity_level = 3  # 0:Verbose, 1:Info, 2:Warning, 3:Error, 4:Fatal
                 
-                providers = [self.provider_name]
-                options = list(self.provider_options)
-                if is_trt and "CUDAExecutionProvider" in ort.get_available_providers():
-                    providers.append("CUDAExecutionProvider")
-                    options.append({"device_id": self.provider_options[0].get("device_id", "0")})
-                try:
-                    session = ort.InferenceSession(
-                        str(resolved_path), sess_options=sess_options,
-                        providers=providers, provider_options=options,
-                    )
-                except Exception:
-                    if not (is_trt and not self._explicit_provider and len(providers) > 1):
-                        raise
-                    logger.debug("Не удалось создать сессию TensorRT для %s; повторная попытка с CUDA.", resolved_path.name)
-                    session = ort.InferenceSession(
-                        str(resolved_path), sess_options=sess_options,
-                        providers=["CUDAExecutionProvider"], provider_options=[options[1]],
-                    )
-                active = session.get_providers()
-                if (is_trt and not self._explicit_provider and self.provider_name not in active
-                        and "CUDAExecutionProvider" not in active and "CUDAExecutionProvider" in providers):
-                    logger.debug("TensorRT не активировался для %s; повторная попытка с CUDA.", resolved_path.name)
-                    session = ort.InferenceSession(
-                        str(resolved_path), sess_options=sess_options,
-                        providers=["CUDAExecutionProvider"], provider_options=[options[1]],
-                    )
+                attempts = provider_attempts(self.provider_name, self.provider_options, explicit=self._explicit_provider)
+                for index, (providers, options) in enumerate(attempts):
+                    last_attempt = index == len(attempts) - 1
+                    try:
+                        # Скрываем длинный вывод ORT об отсутствующих DLL TensorRT.
+                        with suppress_output() if providers[0] == TRT else nullcontext():
+                            session = ort.InferenceSession(
+                                str(resolved_path), sess_options=sess_options,
+                                providers=providers, provider_options=options,
+                            )
+                    except Exception:
+                        if last_attempt:
+                            raise
+                        logger.debug("Не удалось загрузить %s с %s.", resolved_path.name, providers[0], exc_info=True)
+                        continue
+
                     active = session.get_providers()
+                    acceptable = providers[:1] if self._explicit_provider else providers
+                    if any(name in active for name in acceptable):
+                        break
+                    if last_attempt:
+                        raise RuntimeError(f"Провайдер ONNX {providers[0]} не активировался. Провайдеры сессии: {active}.")
+                    # ORT иногда сам переключается на CPU. Сначала даём шанс CUDA.
+                    if CPU in active and attempts[index + 1][0] == [CPU]:
+                        break
+                    del session
+
                 if self.provider_name not in active:
-                    if is_trt and not self._explicit_provider and "CUDAExecutionProvider" in active:
-                        logger.warning("TensorRT не активировался для %s; активен CUDA provider. Проверьте DLL TensorRT.", resolved_path.name)
+                    if CUDA in active:
+                        logger.warning("TensorRT не активировался для %s. Модель загружена с CUDA.", resolved_path.name)
                     else:
-                        raise RuntimeError(f"ONNX provider {self.provider_name} не активировался; доступны в сессии: {active}. Проверьте GPU и DLL.")
+                        logger.warning("GPU недоступен для %s. Модель загружена на CPU.", resolved_path.name)
 
                 self._sessions[resolved_path] = session
                 logger.debug("Модель %s: активные провайдеры сессии: %s", resolved_path.name, ", ".join(active))
