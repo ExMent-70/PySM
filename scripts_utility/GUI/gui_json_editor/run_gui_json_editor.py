@@ -4,8 +4,10 @@
 """CLI wrapper for the public PySM visual JSON editor API."""
 
 import argparse
+import html
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -16,7 +18,7 @@ if str(GUI_SCRIPTS_DIR) not in sys.path:
 
 try:
     from pysm_lib import pysm_context, theme_api
-    from pysm_lib.context_variable_ops import format_error, format_success
+    from pysm_lib.context_variable_ops import format_error
     from pysm_lib.pysm_context import ConfigResolver
     from pysm_lib.pysm_json_editor import (
         JsonEditorStatus,
@@ -29,7 +31,7 @@ try:
         validate_html_layout,
     )
 
-    IS_MANAGED_RUN = getattr(pysm_context, "_context_file_path", None) is not None
+    IS_MANAGED_RUN = pysm_context.is_managed
 except ImportError:
     pysm_context = None
     theme_api = None
@@ -42,9 +44,6 @@ except ImportError:
     validate_html_layout = None
     IS_MANAGED_RUN = False
 
-    def format_success(var_name: str, value) -> str:
-        return f"✅ <b>{var_name}</b> = <i>{value}</i>"
-
     def format_error(message: str) -> str:
         return f"❌ ОШИБКА: {message}"
 
@@ -54,6 +53,45 @@ logger = logging.getLogger(__name__)
 
 OUTPUT_DIALOG = "dialog"
 OUTPUT_CONSOLE_DIALOG = "console_dialog"
+
+
+def _console_text(text: str) -> str:
+    """Keep literal HTML and PySM theme placeholders in the copied JSON."""
+    return html.escape(text, quote=False).replace("{", "&#123;")
+
+
+def _format_result(var_name: str, result) -> str:
+    """Render a single themed console block with a copyable JSON body."""
+    status = {
+        JsonEditorStatus.SAVED: "Сохранено",
+        JsonEditorStatus.UNCHANGED: "Без изменений",
+        JsonEditorStatus.CANCELLED: "Отмена · исходное значение",
+    }[result.status]
+    source = json.dumps(result.value, ensure_ascii=False, indent=4)
+    # QTextDocument normalizes these characters when copying plain text.
+    source = source.translate({0xA0: r"\u00a0", 0x2028: r"\u2028", 0x2029: r"\u2029"})
+
+    def highlight(match: re.Match) -> str:
+        token = _console_text(match.group())
+        if source.startswith(":", match.end()):
+            if source.startswith((": {", ": ["), match.end()):
+                return f"<b>{token}</b>"
+            return token
+        style = "status_success" if token.startswith('"') else "script_arg_value"
+        return f'<span style="{{theme.{style}}}">{token}</span>'
+
+    # Match whole JSON strings before literals so quoted numbers and escapes stay intact.
+    body = re.sub(r'"(?:[^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?', highlight, source)
+    return (
+        '<table width="100%" cellspacing="0" cellpadding="0">'
+        '<tr><td style="{theme.script_header_block} padding: 5px 9px;">'
+        f'<b>{_console_text(var_name)}</b></td>'
+        '<td align="right" style="{theme.script_header_block} padding: 5px 9px;">'
+        f'<span style="font-weight: normal;">{status}</span></td></tr>'
+        '<tr><td colspan="2" style="padding: 7px 9px;">'
+        '<span style="{theme.script_stdout} font-family: Consolas, monospace; white-space: pre-wrap;">'
+        f'{body}</span></td></tr></table>'
+    )
 
 
 def get_config() -> argparse.Namespace:
@@ -163,11 +201,10 @@ def main() -> int:
         return 1
 
     if result.status == JsonEditorStatus.CANCELLED and not pysm_context.exists(config.var_name):
-        logger.info("Переменная '%s' не создана: редактирование отменено.", config.var_name)
+        logger.info("Переменная '%s' не создана: редактирование отменено.", _console_text(config.var_name))
         return 0
 
-    value = json.dumps(result.value, ensure_ascii=False, indent=2)
-    logger.info(format_success(config.var_name, value))
+    pysm_context.log_html(_format_result(config.var_name, result))
     return 0
 
 

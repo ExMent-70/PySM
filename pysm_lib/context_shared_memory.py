@@ -198,6 +198,10 @@ class SharedMemoryContextStore:
         except SharedMemoryContextError:
             return 0
 
+    def transaction_lock(self):
+        """Hold the same reentrant mutex across a read, validation and publication."""
+        return _named_mutex(self._mutex_name, self._mutex_timeout_ms)
+
     def load(self) -> Dict[str, Any]:
         with _named_mutex(self._mutex_name, self._mutex_timeout_ms):
             for _ in range(3):

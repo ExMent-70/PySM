@@ -18,6 +18,8 @@
 """
 
 import argparse
+import copy
+from threading import RLock
 import atexit  # <-- НОВЫЙ ИМПОРТ ДЛЯ АВТОСОХРАНЕНИЯ
 import base64
 import os
@@ -205,6 +207,65 @@ class PySMContext:
         except (json.JSONDecodeError, FileNotFoundError):
             self._raw_context_data_cache = {}
             return self._raw_context_data_cache
+
+    _memory_lock = RLock()
+
+    def apply_changes(self, prepare):
+        """Run prepare(staged_context) under the store lock and publish once.
+
+        The callback must not display dialogs. Raise to discard all changes.
+        A staged context has no backing store, exit hook or live IPC channel.
+        """
+        store = getattr(self, "_context_store", None)
+        path = self._context_file_path
+        if getattr(self, "_context_mode", None) == "shared_memory" and not isinstance(store, SharedMemoryContextStore):
+            raise ContextStoreError("Общая память контекста недоступна.")
+        backend = store or (FileContextStore(path) if path else None)
+        events = {}
+        with backend.transaction_lock() if backend else self._memory_lock:
+            if backend and self._is_dirty:
+                raise ContextStoreError("В кэше PySM есть незаписанные изменения. Сначала сохраните их.")
+            if isinstance(backend, FileContextStore):
+                current = backend.load_strict()
+            elif backend:
+                current = backend.load()
+            else:
+                current = self._raw_context_data_cache or {}
+
+            staged = PySMContext.__new__(PySMContext)
+            staged._context_file_path = None
+            staged._context_store = None
+            staged._raw_context_data_cache = copy.deepcopy(current)
+            staged._is_dirty = False
+
+            def buffer(action, **kwargs):
+                keys = kwargs["keys"] if action == "remove" else [kwargs["key"]]
+                for key in keys:
+                    events[key] = action
+
+            staged._send_ipc_update = buffer
+            result = prepare(staged)
+            data = staged._raw_context_data_cache
+            if events:
+                for key in events:
+                    if current.get(key, {}).get("read_only"):
+                        raise ContextStoreError(f"Переменная '{key}' защищена от записи.")
+                json.dumps(data, allow_nan=False)
+                if store:
+                    store.save(data)
+                elif path:
+                    self._atomic_write_json(path, data)
+                self._is_dirty = False
+            self._raw_context_data_cache = data
+            if backend:
+                self._context_store_generation = backend.generation
+
+        for key, action in events.items():
+            if action == "remove":
+                self._send_ipc_update("remove", keys=[key])
+            else:
+                self._send_ipc_update("set", key=key, value=data[key]["value"], var_type=data[key]["type"])
+        return result
 
     def commit(self) -> None:
         """

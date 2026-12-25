@@ -14,7 +14,8 @@ from typing import Any, Dict, Optional
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QPushButton, QStyleOptionViewItem, QWidget
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QMessageBox, QPushButton, QStyleOptionViewItem, QWidget
 
 from pysm_lib.pysm_context import PySMContext
 from pysm_lib.pysm_json_editor import (
@@ -198,6 +199,254 @@ class JsonEditorApiTests(unittest.TestCase):
         self.assertIn("Удалить схему", labels)
         self.assertFalse(menu.actions()[-1].icon().isNull())
 
+    def test_schema_navigation_uses_exact_path_in_draft(self) -> None:
+        context = make_context()
+        context.set("project", {"first": {"name": "A"}, "second": {"name": "B"}})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        editor.create_default_schema()
+        editor.tabs.setCurrentWidget(editor.view)
+        before = copy.deepcopy(editor.current_data()), copy.deepcopy(editor.schema_data)
+
+        menu = QMenu(editor)
+        editor.add_schema_navigation_action(menu, "second.name")
+        action = menu.actions()[-1]
+        self.assertTrue(action.isEnabled())
+        action.trigger()
+
+        self.assertIs(editor.tabs.currentWidget(), editor.schema_view)
+        self.assertEqual(editor.schema_view.currentIndex().internalPointer().schema_path, "second.name")
+        self.assertTrue(editor.schema_view.isExpanded(editor.schema_view.currentIndex()))
+        self.assertEqual((editor.current_data(), editor.schema_data), before)
+        self.assertFalse(context.exists("project__schema"))
+
+    def test_variable_navigation_from_schema_field_and_property(self) -> None:
+        context = make_context()
+        context.set("project", {"first": {"name": "A"}, "second": {"name": "B"}})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        editor.create_default_schema()
+        model = editor.schema_model
+        field = model.field_nodes["second.name"]
+        prop = next(child for child in field.children if child.key == "description")
+        before = copy.deepcopy(editor.current_data()), copy.deepcopy(editor.schema_data)
+        self.assertIs(editor.schema_field_for_node(field), field)
+        self.assertIs(editor.schema_field_for_node(prop), field)
+
+        editor.view.collapseAll()
+        menu = QMenu(editor.schema_view)
+        editor.add_variable_navigation_action(menu, field.schema_path)
+        self.assertTrue(menu.actions()[-1].isEnabled())
+        menu.actions()[-1].trigger()
+        self.assertIs(editor.tabs.currentWidget(), editor.view)
+        self.assertEqual(editor.view.currentIndex().internalPointer().path, "second.name")
+        self.assertTrue(editor.view.isExpanded(editor.view.currentIndex().parent()))
+        self.assertEqual((editor.current_data(), editor.schema_data), before)
+        self.assertFalse(context.exists("project__schema"))
+
+        missing = QMenu(editor.schema_view)
+        editor.add_variable_navigation_action(missing, "missing.path")
+        self.assertFalse(missing.actions()[-1].isEnabled())
+
+    def test_variable_shortcut_from_schema_property_and_editing(self) -> None:
+        editor = create_json_editor("project", context=make_context())
+        editor.show()
+        self.app.processEvents()
+        field = editor.schema_model.field_nodes["settings.quality"]
+        prop = next(child for child in field.children if child.key == "description")
+        editor.tabs.setCurrentWidget(editor.schema_view)
+        editor.schema_view.setCurrentIndex(editor.schema_model.index_for_node(prop))
+        editor.schema_view.setFocus()
+        QTest.keyClick(editor.schema_view, Qt.Key_1)
+        self.assertIs(editor.tabs.currentWidget(), editor.view)
+        self.assertEqual(editor.view.currentIndex().internalPointer().path, "settings.quality")
+
+        editor.tabs.setCurrentWidget(editor.schema_view)
+        prop_index = editor.schema_model.index_for_node(prop, 1)
+        editor.schema_view.setCurrentIndex(prop_index)
+        editor.schema_view.edit(prop_index)
+        self.app.processEvents()
+        line_edit = editor.schema_view.findChild(QLineEdit)
+        self.assertIsNotNone(line_edit)
+        line_edit.clear()
+        QTest.keyClicks(line_edit, "1")
+        self.assertEqual(line_edit.text(), "1")
+        self.assertIs(editor.tabs.currentWidget(), editor.schema_view)
+
+    def test_variable_context_menu_shortcut_uses_clicked_path(self) -> None:
+        editor = create_json_editor("project", context=make_context())
+        editor.show()
+        editor.tabs.setCurrentWidget(editor.schema_view)
+        self.app.processEvents()
+        menu = QMenu(editor.schema_view)
+        editor.add_variable_navigation_action(menu, "settings.watermark")
+        menu.popup(editor.schema_view.mapToGlobal(editor.schema_view.rect().center()))
+        self.app.processEvents()
+        QTest.keyClick(menu, Qt.Key_1)
+        self.app.processEvents()
+        self.assertIs(editor.tabs.currentWidget(), editor.view)
+        self.assertEqual(editor.view.currentIndex().internalPointer().path, "settings.watermark")
+        menu.close()
+
+    def test_schema_property_context_menu_navigates_to_owner(self) -> None:
+        editor = create_json_editor("project", context=make_context())
+        editor.show()
+        editor.tabs.setCurrentWidget(editor.schema_view)
+        model = editor.schema_model
+        field = model.field_nodes["settings.quality"]
+        prop = next(child for child in field.children if child.key == "description")
+        prop_index = model.index_for_node(prop)
+        editor.schema_view.scrollTo(prop_index)
+        self.app.processEvents()
+        position = editor.schema_view.visualRect(prop_index).center()
+        self.assertEqual(editor.schema_view.indexAt(position).internalPointer(), prop)
+        found = []
+
+        def activate_menu_action():
+            popup = QApplication.activePopupWidget()
+            if popup is not None:
+                action = next((item for item in popup.actions() if item.text().startswith("Перейти к элементу переменной")), None)
+                found.append(action is not None and action.isEnabled())
+                if action is not None:
+                    action.trigger()
+                popup.close()
+
+        QTimer.singleShot(0, activate_menu_action)
+        editor.open_schema_menu(position)
+        self.assertEqual(found, [True])
+        self.assertEqual(editor.view.currentIndex().internalPointer().path, "settings.quality")
+
+    def test_schema_shortcut_navigates_and_does_not_interrupt_editing(self) -> None:
+        context = make_context()
+        editor = create_json_editor("project", context=context)
+        editor.show()
+        self.app.processEvents()
+        node = next(child for child in editor.model.root.children if child.key == "name")
+        index = editor.model.index_for_node(node)
+        editor.view.setCurrentIndex(index)
+        editor.view.setFocus()
+        QTest.keyClick(editor.view, Qt.Key_1)
+        self.assertIs(editor.tabs.currentWidget(), editor.schema_view)
+        self.assertEqual(editor.schema_view.currentIndex().internalPointer().schema_path, "name")
+
+        editor.tabs.setCurrentWidget(editor.view)
+        value_index = editor.model.index_for_node(node, 1)
+        editor.view.setCurrentIndex(value_index)
+        editor.view.edit(value_index)
+        self.app.processEvents()
+        line_edit = editor.view.findChild(QLineEdit)
+        self.assertIsNotNone(line_edit)
+        line_edit.clear()
+        QTest.keyClicks(line_edit, "1")
+        self.assertEqual(line_edit.text(), "1")
+        self.assertIs(editor.tabs.currentWidget(), editor.view)
+
+    def test_schema_context_menu_shortcut_uses_menu_item_path(self) -> None:
+        context = make_context()
+        editor = create_json_editor("project", context=context)
+        editor.show()
+        self.app.processEvents()
+        menu = QMenu(editor.view)
+        editor.add_schema_navigation_action(menu, "settings.quality")
+        self.assertIn("&1", menu.actions()[-1].text())
+        menu.popup(editor.view.mapToGlobal(editor.view.rect().center()))
+        self.app.processEvents()
+        QTest.keyClick(menu, Qt.Key_1)
+        self.app.processEvents()
+        self.assertIs(editor.tabs.currentWidget(), editor.schema_view)
+        self.assertEqual(editor.schema_view.currentIndex().internalPointer().schema_path, "settings.quality")
+        menu.close()
+
+    def test_schema_tree_preserves_hierarchy_and_flat_storage(self) -> None:
+        context = make_context()
+        context.set("project", {"settings": {"label": {"child": 1}}, "items": [{"name": "A"}]})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        editor.create_default_schema()
+        model = editor.schema_model
+        nodes = model.field_nodes
+        self.assertIs(nodes["settings.label"].parent, nodes["settings"])
+        self.assertIs(nodes["settings.label.child"].parent, nodes["settings.label"])
+        self.assertIs(nodes["items.0.name"].parent, nodes["items.0"])
+        self.assertIs(nodes["items.0"].parent, nodes["items"])
+        self.assertFalse(nodes["items.0"].has_schema_properties)
+
+        settings = nodes["settings"]
+        label_property = next(child for child in settings.children if child.key == "label" and not model.is_field_node(child))
+        label_key = next(child for child in settings.children if child.key == "label" and model.is_field_node(child))
+        self.assertIs(label_key, nodes["settings.label"])
+        self.assertTrue(model.setData(model.index_for_node(label_property, 1), "Настройки"))
+        self.assertEqual(editor.schema_data["fields"]["settings"]["label"], "Настройки")
+        self.assertIn("settings.label.child", editor.schema_data["fields"])
+
+        editor.schema_view.collapseAll()
+        editor.go_to_schema("items.0.name")
+        self.assertTrue(editor.schema_view.isExpanded(model.index_for_node(nodes["items"])))
+        self.assertTrue(editor.schema_view.isExpanded(model.index_for_node(nodes["items.0"])))
+        self.assertEqual(editor.schema_view.currentIndex().internalPointer().schema_path, "items.0.name")
+        editor.save()
+        fields = context.get("project__schema")["fields"]
+        self.assertEqual(fields["settings"]["label"], "Настройки")
+        self.assertIn("items.0.name", fields)
+        self.assertNotIn("items.0", fields)
+
+    def test_parent_names_are_bold_and_update_when_children_change(self) -> None:
+        context = make_context()
+        context.set("project", {"group": {}, "leaf": "value"})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        group, leaf = editor.model.root.children
+        group_index = editor.model.index_for_node(group)
+        leaf_index = editor.model.index_for_node(leaf)
+        self.assertIsNone(editor.model.data(group_index, Qt.FontRole))
+        self.assertIsNone(editor.model.data(leaf_index, Qt.FontRole))
+
+        self.assertTrue(editor.model.insert_child(group, "child", 1))
+        self.assertTrue(editor.model.data(group_index, Qt.FontRole).bold())
+        editor.create_default_schema()
+        field_index = editor.schema_index_for_path("group.child")
+        self.assertTrue(editor.schema_model.data(field_index, Qt.FontRole).bold())
+        field = field_index.internalPointer()
+        label = next(child for child in field.children if child.key == "label")
+        self.assertIsNone(editor.schema_model.data(editor.schema_model.index_for_node(label), Qt.FontRole))
+
+        self.assertTrue(editor.model.remove_node(group.children[0]))
+        self.assertIsNone(editor.model.data(group_index, Qt.FontRole))
+
+    def test_font_update_does_not_rebuild_schema_twice(self) -> None:
+        context = make_context()
+        context.set("project", {"group": {}})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        editor.create_default_schema()
+        group = editor.model.root.children[0]
+        with patch.object(editor, "refresh_schema_view", wraps=editor.refresh_schema_view) as refresh:
+            editor.model.insert_child(group, "child", 1)
+            self.assertEqual(refresh.call_count, 1)
+            editor.model.remove_node(group.children[0])
+            self.assertEqual(refresh.call_count, 2)
+
+    def test_schema_navigation_disabled_without_matching_schema_row(self) -> None:
+        context = make_context()
+        context.set("project", {"items": ["value"]})
+        context.remove("project__schema")
+        editor = create_json_editor("project", context=context)
+        menu = QMenu(editor)
+        editor.add_schema_navigation_action(menu, "items")
+        self.assertFalse(menu.actions()[-1].isEnabled())
+
+        editor.create_default_schema()
+        menu = QMenu(editor)
+        editor.add_schema_navigation_action(menu, "items.0")
+        self.assertFalse(menu.actions()[-1].isEnabled())
+        array_element = editor.schema_model.field_nodes["items.0"]
+        self.assertIs(editor.schema_field_for_node(array_element), array_element)
+        menu = QMenu(editor.schema_view)
+        editor.add_variable_navigation_action(menu, "items.0")
+        self.assertTrue(menu.actions()[-1].isEnabled())
+        menu.actions()[-1].trigger()
+        self.assertEqual(editor.view.currentIndex().internalPointer().path, "items.0")
+
     def test_export_without_schema_does_not_leave_stale_schema(self) -> None:
         context = make_context()
         context.remove("project__schema")
@@ -327,7 +576,7 @@ class JsonEditorApiTests(unittest.TestCase):
             editor = next(
                 widget
                 for widget in QApplication.topLevelWidgets()
-                if isinstance(widget, JsonEditor)
+                if isinstance(widget, JsonEditor) and widget.isVisible()
             )
             editor.cancel()
 
@@ -373,13 +622,13 @@ class JsonEditorApiTests(unittest.TestCase):
         editor.save()
         self.assertTrue(context.exists("project__schema"))
         editor = create_json_editor("project", context=context)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes), patch.object(QMessageBox, "exec", return_value=QMessageBox.Yes):
+        with patch.object(QMessageBox, "exec", return_value=QMessageBox.Yes):
             editor.toggle_schema()
             self.assertTrue(context.exists("project__schema"))
             editor.cancel()
         self.assertTrue(context.exists("project__schema"))
         editor = create_json_editor("project", context=context)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+        with patch.object(QMessageBox, "exec", return_value=QMessageBox.Yes):
             editor.toggle_schema()
         editor.save()
         self.assertFalse(context.exists("project__schema"))

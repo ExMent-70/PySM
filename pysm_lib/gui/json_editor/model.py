@@ -6,9 +6,12 @@ import logging
 from typing import Any, Optional
 
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QMessageBox
 
 from ...pysm_icons import icons
+from .numbers import range_error, reset_hint
+from .paths import dotted, entries, supported
 
 
 logger = logging.getLogger(__name__)
@@ -65,27 +68,19 @@ def build_default_schema(title: str, data: Any) -> dict[str, Any]:
         "fields": {},
     }
 
-    def walk(value: Any, path: str = "") -> None:
-        if isinstance(value, dict):
-            for key, child_value in value.items():
-                child_path = f"{path}.{key}" if path else str(key)
-                schema["fields"][child_path] = {
-                    "label": str(key),
-                    "description": "",
-                    "widget": json_type_name(child_value),
-                    "icon": DEFAULT_ICON_BY_TYPE.get(
-                        type(child_value).__name__,
-                        "FILE_CODE",
-                    ),
-                }
-                walk(child_value, child_path)
-        elif isinstance(value, list):
-            for index, child_value in enumerate(value):
-                child_path = f"{path}.{index}" if path else str(index)
-                walk(child_value, child_path)
-
-    walk(data)
+    for parts, child in entries(data):
+        if not all(map(supported, parts)):
+            raise ValueError(f"Недопустимый путь схемы версии 1 — {parts!r}")
+        if isinstance(parts[-1], str):
+            schema["fields"][dotted(parts)] = field_defaults(parts[-1], child)
     return schema
+
+
+def field_defaults(key, value):
+    return {
+        "label": str(key), "description": "", "widget": json_type_name(value),
+        "icon": DEFAULT_ICON_BY_TYPE.get(type(value).__name__, "FILE_CODE"),
+    }
 
 
 class SchemaIndex:
@@ -97,7 +92,10 @@ class SchemaIndex:
         self.fields = fields if isinstance(fields, dict) else {}
 
     def field(self, node: "Node") -> dict[str, Any]:
-        for key in (node.path, str(node.key)):
+        if not node.addressable:
+            return {}
+        keys = (node.path,) if isinstance(node.key, int) else (node.path, str(node.key))
+        for key in keys:
             value = self.fields.get(key)
             if isinstance(value, dict):
                 return value
@@ -130,14 +128,15 @@ class Node:
         self.key = key
         self.value = value
         self.parent = parent
+        self.row = len(parent.children) if parent else 0
         self.children: list[Node] = []
         self.path = self._build_path()
         self.rebuild_children()
 
     def _build_path(self) -> str:
-        if not self.parent or self.parent.key == "root":
-            return "" if self.key == "root" else str(self.key)
-        return f"{self.parent.path}.{self.key}" if self.parent.path else str(self.key)
+        self.parts = self.parent.parts + (self.key,) if self.parent else ()
+        self.addressable = all(map(supported, self.parts))
+        return dotted(self.parts)
 
     def rebuild_children(self) -> None:
         self.children = []
@@ -150,7 +149,8 @@ class Node:
 
     def refresh_paths(self) -> None:
         self.path = self._build_path()
-        for child in self.children:
+        for row, child in enumerate(self.children):
+            child.row = row
             child.refresh_paths()
 
     def is_leaf(self) -> bool:
@@ -193,7 +193,7 @@ class JsonModel(QAbstractItemModel):
         grand = parent.parent
         if not grand:
             return QModelIndex()
-        return self.createIndex(grand.children.index(parent), 0, parent)
+        return self.createIndex(parent.row, 0, parent)
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
@@ -201,6 +201,11 @@ class JsonModel(QAbstractItemModel):
 
         node = index.internalPointer()
         column = index.column()
+
+        if role == Qt.FontRole and column == 0 and node.children:
+            font = QFont()
+            font.setBold(True)
+            return font
 
         if role == Qt.DecorationRole and column == 0 and icons:
             icon_name = self.schema.icon_for(node)
@@ -225,9 +230,10 @@ class JsonModel(QAbstractItemModel):
         if role == Qt.ToolTipRole:
             field = self.schema.field(node)
             description = field.get("description") or field.get("help")
-            if description:
-                return str(description)
-            return node.path
+            lines = [str(description or node.path)]
+            if not self.schema_mode and node.is_leaf():
+                lines.append(reset_hint(field, node.value))
+            return "\n".join(lines)
 
         return None
 
@@ -249,7 +255,13 @@ class JsonModel(QAbstractItemModel):
             return False
 
         try:
-            node.value = self.convert_value(value, node.value)
+            converted = self.convert_value(value, node.value)
+            if type(converted) is type(node.value) and converted == node.value:
+                return True
+            problem = range_error(self.schema.field(node), converted)
+            if problem:
+                raise ValueError(problem)
+            node.value = converted
         except (TypeError, ValueError) as exc:
             QMessageBox.warning(None, "Ошибка", f"Некорректное значение: {exc}")
             return False
@@ -268,7 +280,7 @@ class JsonModel(QAbstractItemModel):
     def index_for_node(self, node: Node, column: int = 0) -> QModelIndex:
         if node == self.root or not node.parent:
             return QModelIndex()
-        return self.createIndex(node.parent.children.index(node), column, node)
+        return self.createIndex(node.row, column, node)
 
     def convert_value(self, value: Any, old_value: Any) -> Any:
         if isinstance(old_value, bool):
@@ -278,7 +290,7 @@ class JsonModel(QAbstractItemModel):
         if isinstance(old_value, int) and not isinstance(old_value, bool):
             return int(value)
         if isinstance(old_value, float):
-            return float(value)
+            return float(str(value).replace(",", "."))
         if old_value is None:
             if str(value).strip().lower() in ("", "none", "null"):
                 return None
@@ -289,6 +301,9 @@ class JsonModel(QAbstractItemModel):
         parent = node.parent
         if not parent or not isinstance(parent.value, dict):
             return False
+        if not self.schema_mode and not supported(new_key):
+            QMessageBox.warning(None, "Ошибка", "В имени ключа недопустимы точка, фигурные скобки и пустая строка.")
+            return False
         if not new_key:
             QMessageBox.warning(None, "Ошибка", "Имя ключа не может быть пустым.")
             return False
@@ -297,6 +312,12 @@ class JsonModel(QAbstractItemModel):
             return False
 
         old_key = node.key
+        if not self.schema_mode and self.schema.fields and old_key != new_key:
+            prefix = dotted(parent.parts + (new_key,))
+            if any(path == prefix or path.startswith(prefix + ".") for path in self.schema.fields):
+                QMessageBox.warning(None, "Переименование",
+                                    f"Для '{prefix}' уже есть свойства схемы. Переименование может их заменить.")
+                return False
         node.key = new_key
         items = []
         for child in parent.children:
@@ -321,6 +342,9 @@ class JsonModel(QAbstractItemModel):
 
         if isinstance(parent_node.value, dict):
             key = str(key)
+            if not self.schema_mode and not supported(key):
+                QMessageBox.warning(None, "Ошибка", "В имени ключа недопустимы точка, фигурные скобки и пустая строка.")
+                return False
             if not key:
                 QMessageBox.warning(None, "Ошибка", "Имя ключа не может быть пустым.")
                 return False
@@ -340,6 +364,8 @@ class JsonModel(QAbstractItemModel):
         parent_node.children.append(Node(key, value, parent_node))
         parent_node.refresh_paths()
         self.endInsertRows()
+        if row == 0 and parent_index.isValid():
+            self.dataChanged.emit(parent_index, parent_index, [Qt.FontRole])
         return True
 
     def remove_node(self, node: Node) -> bool:
@@ -360,6 +386,8 @@ class JsonModel(QAbstractItemModel):
                 child.key = index
         parent.refresh_paths()
         self.endRemoveRows()
+        if not parent.children and parent_index.isValid():
+            self.dataChanged.emit(parent_index, parent_index, [Qt.FontRole])
         return True
 
     def to_python(self, node: Optional[Node] = None) -> Any:

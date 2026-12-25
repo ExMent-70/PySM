@@ -1,5 +1,6 @@
 """Qt delegates and small dialogs used by the visual JSON editor."""
 
+import sys
 from decimal import Decimal
 
 from PySide6.QtCore import QSize, Qt
@@ -19,7 +20,45 @@ from PySide6.QtWidgets import (
 )
 
 from ...pysm_icons import ICON_CATEGORIES, icons
+from .dialogs import edit_text
 from .model import Node, default_value_for_type
+from .numbers import limits_error, range_error, reset_hint
+
+
+def numeric_editor(parent, value, field):
+    """Use spin boxes only where Qt can round-trip the value and default."""
+    default = field.get("default", value)
+    if type(default) is not type(value):
+        default = value
+    if limits_error(field, value) or range_error(field, value):
+        editor = QLineEdit(parent)
+        editor.setToolTip(limits_error(field, value) or range_error(field, value))
+        return editor
+    if not any(key in field for key in ("min", "max", "step", "decimals")):
+        # An unbounded value may be replaced with an arbitrary int or exponent.
+        return QLineEdit(parent)
+    if type(value) is int:
+        values = (value, default, field.get("min", -2**31), field.get("max", 2**31-1), field.get("step", 1))
+        if any(v % 1 or not -2**31 <= v < 2**31 for v in values):
+            return QLineEdit(parent)
+        editor = QSpinBox(parent)
+        editor.setRange(int(values[2]), int(values[3]))
+        editor.setSingleStep(int(values[4]))
+        return editor
+
+    step = field.get("step", 0.01)
+    bounds = (field.get("min", -sys.float_info.max), field.get("max", sys.float_info.max))
+    numbers = [value, default, step, *bounds]
+    if any(abs(v) > sys.float_info.max for v in numbers):
+        return QLineEdit(parent)
+    precision = max(field.get("decimals", 4), *(-Decimal(str(v)).as_tuple().exponent for v in numbers))
+    if precision > 15 or any("e" in str(v).lower() or abs(v) >= 1e14 for v in (value, default)):
+        return QLineEdit(parent)
+    editor = QDoubleSpinBox(parent)
+    editor.setDecimals(precision)
+    editor.setRange(*bounds)
+    editor.setSingleStep(step)
+    return editor
 
 
 WIDGET_TYPES = ["string", "int", "float", "bool", "object", "array", "null"]
@@ -40,18 +79,23 @@ class ValueDelegate(QStyledItemDelegate):
         field = model.schema.field(node)
 
         editor = self.create_value_editor(parent, node, model, field, index)
+        if model.schema_mode and node.key in ("description", "help") and isinstance(node.value, str):
+            wrapper = QWidget(parent)
+            layout = QHBoxLayout(wrapper)
+            layout.setContentsMargins(0, 0, 0, 0)
+            wrapper.value_editor = editor
+            wrapper.setFocusProxy(editor)
+            layout.addWidget(editor, 1)
+            button = QPushButton("…", wrapper)
+            button.setToolTip("Открыть многострочный редактор")
+            button.clicked.connect(lambda: self.edit_description(wrapper))
+            layout.addWidget(button)
+            return wrapper
         if model.schema_mode or "default" not in field:
             return editor
 
         default = field["default"]
-        if type(default) is not type(node.value):
-            return editor
-        if isinstance(editor, QDoubleSpinBox):
-            precision = max(0, -Decimal(str(default)).as_tuple().exponent)
-            editor.setDecimals(max(editor.decimals(), min(precision, 17)))
-        if isinstance(editor, (QSpinBox, QDoubleSpinBox)):
-            editor.setMinimum(min(editor.minimum(), default))
-            editor.setMaximum(max(editor.maximum(), default))
+        allowed = type(default) is type(node.value) and not range_error(field, default)
         wrapper = QWidget(parent)
         layout = QHBoxLayout(wrapper)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -67,7 +111,8 @@ class ValueDelegate(QStyledItemDelegate):
             button.setIconSize(QSize(20, 20))
         else:
             button.setText("Сброс")
-        button.setToolTip("Сбросить значение по умолчанию")
+        button.setEnabled(bool(allowed))
+        button.setToolTip(reset_hint(field, node.value))
         button.setAccessibleName("Сбросить значение по умолчанию")
         layout.addWidget(button)
         button.clicked.connect(lambda: self.reset_to_default(wrapper))
@@ -97,20 +142,8 @@ class ValueDelegate(QStyledItemDelegate):
             editor.setMinimumHeight(self.ROW_HEIGHT - 2)
             return editor
 
-        if isinstance(node.value, int) and not isinstance(node.value, bool):
-            editor = QSpinBox(parent)
-            editor.setMinimum(int(field.get("min", -(10**9))))
-            editor.setMaximum(int(field.get("max", 10**9)))
-            editor.setSingleStep(int(field.get("step", 1)))
-            editor.setMinimumHeight(self.ROW_HEIGHT - 2)
-            return editor
-
-        if isinstance(node.value, float):
-            editor = QDoubleSpinBox(parent)
-            editor.setDecimals(int(field.get("decimals", 4)))
-            editor.setMinimum(float(field.get("min", -(10**9))))
-            editor.setMaximum(float(field.get("max", 10**9)))
-            editor.setSingleStep(float(field.get("step", 0.01)))
+        if type(node.value) in (int, float):
+            editor = numeric_editor(parent, node.value, field)
             editor.setMinimumHeight(self.ROW_HEIGHT - 2)
             return editor
 
@@ -126,7 +159,10 @@ class ValueDelegate(QStyledItemDelegate):
 
     def setEditorData(self, editor, index):
         value = index.internalPointer().value
-        self.set_editor_value(getattr(editor, "value_editor", editor), value)
+        control = getattr(editor, "value_editor", editor)
+        self.set_editor_value(control, value)
+        if isinstance(control, (QSpinBox, QDoubleSpinBox)):
+            control.initial_value = control.value()
 
     def set_editor_value(self, editor, value):
         if isinstance(editor, QComboBox):
@@ -151,9 +187,17 @@ class ValueDelegate(QStyledItemDelegate):
         elif isinstance(editor, QCheckBox):
             model.setData(index, editor.isChecked(), Qt.EditRole)
         elif isinstance(editor, (QSpinBox, QDoubleSpinBox)):
-            model.setData(index, editor.value(), Qt.EditRole)
+            if editor.value() != getattr(editor, "initial_value", None):
+                model.setData(index, editor.value(), Qt.EditRole)
         else:
             model.setData(index, editor.text(), Qt.EditRole)
+
+    def edit_description(self, wrapper):
+        text = edit_text(wrapper, wrapper.value_editor.text())
+        if text is not None:
+            wrapper.value_editor.setText(text)
+            self.commitData.emit(wrapper)
+            self.closeEditor.emit(wrapper)
 
     def reset_to_default(self, editor):
         self.set_editor_value(editor.value_editor, editor.default_value)
