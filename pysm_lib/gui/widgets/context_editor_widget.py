@@ -47,7 +47,6 @@ class ContextEditorWidget(QWidget):
         self.known_args_meta = known_args_meta
         self.script_entries = script_entries
         self.get_script_name_func = get_script_name_func
-        self._data: Dict[str, ContextVariableModel] = {}
 
         self._init_ui()
         self._connect_signals()
@@ -89,6 +88,7 @@ class ContextEditorWidget(QWidget):
         self.remove_btn.clicked.connect(self._on_remove_variable)
         self.editor.table.itemSelectionChanged.connect(self._update_button_states)
         self.editor.data_changed.connect(self.data_changed.emit)
+        self.editor.context_json_requested.connect(self._edit_json)
         self.search_bar.textChanged.connect(self._filter_table)
         self.editor.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
 
@@ -116,12 +116,32 @@ class ContextEditorWidget(QWidget):
                     read_only=True,
                 )
                 dialog.exec()
-        else:
-            self.editor.on_cell_double_clicked(row, column)
+
+    @Slot(str)
+    def _edit_json(self, name: str):
+        """Обновить строки переменной и схемы в черновике окна параметров."""
+        from ..json_editor.workflow import edit_workflow_json
+
+        title = self.locale_manager.get("dialogs.context_editor.json_editor_title")
+        try:
+            updated = edit_workflow_json(self.window(), self.get_data(), name, title)
+        except ValueError as exc:
+            QMessageBox.warning(self, title, str(exc))
+            return
+        if updated is None:
+            return
+        self.set_data(updated)
+        table = self.editor.table
+        for row in range(table.rowCount()):
+            if table.item(row, 0).text() == name and not table.isRowHidden(row):
+                table.selectRow(row)
+                break
+        self.data_changed.emit()
 
     def set_data(self, data: Dict[str, ContextVariableModel]):
-        self._data = {k: v.model_copy(deep=True) for k, v in data.items()}
-        self.editor.set_data(self._data)
+        self.editor.set_data(data)
+        self._filter_table(self.search_bar.text())
+        self._update_button_states()
 
     def get_data(self) -> Dict[str, ContextVariableModel]:
         return self.editor.get_updated_context_vars()
@@ -134,11 +154,12 @@ class ContextEditorWidget(QWidget):
         if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", name):
             QMessageBox.warning(self, self.locale_manager.get("general.error_title"), self.locale_manager.get("dialogs.context_editor.add_invalid_name_error", name=name))
             return
-        if name in self._data:
+        data = self.get_data().copy()
+        if name in data:
             QMessageBox.warning(self, self.locale_manager.get("general.error_title"), self.locale_manager.get("dialogs.context_editor.add_duplicate_error", name=name))
             return
-        self._data[name] = ContextVariableModel(type="string")
-        self.set_data(self._data)
+        data[name] = ContextVariableModel(type="string")
+        self.set_data(data)
         self.data_changed.emit()
 
     @Slot()
@@ -151,7 +172,8 @@ class ContextEditorWidget(QWidget):
         selected_meta, selected_name = dialog.get_selected_arg_meta()
         if not selected_meta: return
         name = selected_name
-        if name in self._data:
+        data = self.get_data().copy()
+        if name in data:
             QMessageBox.warning(self, self.locale_manager.get("general.error_title"), self.locale_manager.get("dialogs.context_editor.add_duplicate_error", name=name))
             return
         new_var = ContextVariableModel(
@@ -160,8 +182,8 @@ class ContextEditorWidget(QWidget):
             description=selected_meta.description,
             choices=selected_meta.choices,
         )
-        self._data[name] = new_var
-        self.set_data(self._data)
+        data[name] = new_var
+        self.set_data(data)
         self.data_changed.emit()
 
     @Slot()
@@ -169,9 +191,10 @@ class ContextEditorWidget(QWidget):
         selected_rows = self.editor.table.selectionModel().selectedRows()
         if not selected_rows: return
         names_to_remove = [self.editor.table.item(index.row(), 0).text() for index in selected_rows if self.editor.table.item(index.row(), 0)]
+        data = self.get_data().copy()
         for name in names_to_remove:
-            if name in self._data: del self._data[name]
-        self.set_data(self._data)
+            data.pop(name, None)
+        self.set_data(data)
         self.data_changed.emit()
 
     def _update_button_states(self):

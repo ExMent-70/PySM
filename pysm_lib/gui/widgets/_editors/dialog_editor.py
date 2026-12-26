@@ -4,7 +4,7 @@ import json
 import pathlib
 from typing import Any, Tuple
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QGridLayout, QLineEdit, QPushButton, QSizePolicy, QDialog, QVBoxLayout,
     QPlainTextEdit, QDialogButtonBox, QMessageBox, QFileDialog, 
@@ -33,6 +33,8 @@ class DialogEditorWidget(BaseEditor):
 
         if self.var_type in ("string_multiline", "json"):
             self.line_edit.setReadOnly(True)
+            if self.options.get("edit_json"):
+                self.line_edit.installEventFilter(self)
         else:
             self.line_edit.editingFinished.connect(self._on_editing_finished)
 
@@ -46,6 +48,17 @@ class DialogEditorWidget(BaseEditor):
         
         button.clicked.connect(self.on_button_click)
 
+    def eventFilter(self, watched, event):
+        """Поле предпросмотра перехватывает двойной щелчок до таблицы."""
+        if (
+            watched is self.line_edit
+            and event.type() == QEvent.MouseButtonDblClick
+            and event.button() == Qt.LeftButton
+        ):
+            self.on_button_click()
+            return True
+        return super().eventFilter(watched, event)
+
     def _on_editing_finished(self):
         new_value = self.line_edit.text()
         self.value = new_value
@@ -53,6 +66,10 @@ class DialogEditorWidget(BaseEditor):
         self.valueChanged.emit(new_value)
 
     def on_button_click(self):
+        # В контексте рабочего процесса редактор возвращает сразу переменную и схему.
+        edit_json = self.options.get("edit_json")
+        if edit_json and edit_json():
+            return
         new_value, changed = self._handle_button_dialogs()
         if changed:
             self.value = new_value 

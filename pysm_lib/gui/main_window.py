@@ -182,6 +182,14 @@ class MainWindow(QMainWindow):
             )
             self.toolbar.addAction(self.action_settings_toolbar)
 
+            self.action_toggle_scripts_toolbar = QAction(
+                icons.get_qicon("LIST"),
+                self.locale_manager.get("main_window.toolbar.toggle_scripts"),
+                self,
+            )
+            self.action_toggle_scripts_toolbar.setCheckable(True)
+            self.toolbar.addAction(self.action_toggle_scripts_toolbar)
+
             self.action_toggle_console_toolbar = QAction(
                 icons.get_qicon("CONSOLE"),  # <--- ЗАМЕНА
                 self.locale_manager.get("main_window.toolbar.toggle_console"),
@@ -242,7 +250,10 @@ class MainWindow(QMainWindow):
         self.main_splitter.setSizes([450, 500])
         self.main_splitter.setCollapsible(0, False)
         self.main_splitter.setCollapsible(1, True)
+        # При включённой кнопке разделитель не должен сворачивать список до нулевой высоты.
+        self.left_panel_splitter.setCollapsible(0, False)
         self.left_panel_splitter.setSizes([300, 600])
+        self.scripts_widget.hide()
         self.statusBar = QStatusBar(self)
         self.setStatusBar(self.statusBar)
         self.statusBar.showMessage(self.locale_manager.get("main_window.status.ready"))
@@ -270,6 +281,7 @@ class MainWindow(QMainWindow):
         self.action_refresh_scripts_toolbar.triggered.connect(
             self.controller.refresh_available_scripts_list
         )
+        self.action_toggle_scripts_toolbar.toggled.connect(self.scripts_widget.setVisible)
         self.action_toggle_console_toolbar.triggered.connect(
             self._toggle_console_panel_action
         )

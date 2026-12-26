@@ -274,7 +274,6 @@ class JsonEditor(QMainWindow):
 
         self.view = QTreeView()
         self.view.setModel(self.model)
-        self.view.expandAll()
         self.view.setRootIsDecorated(True)
         self.view.setItemsExpandable(True)
         self.view.setExpandsOnDoubleClick(True)
@@ -315,6 +314,8 @@ class JsonEditor(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self.view, "Переменная")
         self.schema_view = QTreeView()
+        for tree in (self.view, self.schema_view):
+            self.fit_keys_on_expand(tree)
         self.schema_view.setUniformRowHeights(True)
         self.schema_view.setAlternatingRowColors(True)
         self.schema_view.setItemDelegateForColumn(1, ValueDelegate())
@@ -328,7 +329,7 @@ class JsonEditor(QMainWindow):
         layout.addWidget(self.build_description_panel())
         layout.addLayout(self.build_buttons())
         if self.schema_data is not None and not self.schema_mode:
-            self.refresh_schema_view()
+            self.refresh_schema_view(expand_new=False)
         self.setCentralWidget(central)
         self.update_description_panel(self.view.currentIndex(), QModelIndex())
         self.width_timer.start(0)
@@ -405,6 +406,22 @@ class JsonEditor(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.width_timer.start(0)
+
+    @staticmethod
+    def fit_keys_on_expand(tree: QTreeView):
+        """Учесть отступы вложенных ключей один раз за команду «Развернуть все»."""
+        timer = QTimer(tree)
+        timer.setSingleShot(True)
+
+        def fit_visible_keys():
+            for column in (0, 3):
+                if not tree.isColumnHidden(column):
+                    width = tree.sizeHintForColumn(column)
+                    if width > tree.columnWidth(column):
+                        tree.setColumnWidth(column, width)
+
+        timer.timeout.connect(fit_visible_keys)
+        tree.expanded.connect(lambda _index: timer.start(0))
 
     def resize_non_value_columns_to_contents(self):
         for column in (0, 2, 3):
@@ -629,7 +646,8 @@ class JsonEditor(QMainWindow):
         self.schema_view.verticalScrollBar().setValue(vertical)
         self.schema_view.horizontalScrollBar().setValue(horizontal)
 
-    def refresh_schema_view(self):
+    def refresh_schema_view(self, *, expand_new=True):
+        """Сохранить раскрытые ветви при обновлении и свернуть дерево при открытии окна."""
         state = self.schema_view_state()
         fields = self.schema_data.get("fields", {})
         self.schema_model = SchemaFieldsModel(self.model.root, fields if isinstance(fields, dict) else {})
@@ -642,7 +660,7 @@ class JsonEditor(QMainWindow):
         self.schema_view.setColumnHidden(3, True)
         self.schema_view.header().setSectionResizeMode(0, QHeaderView.Interactive)
         if not state:
-            if len(self.schema_model.field_nodes) <= 500:
+            if expand_new and len(self.schema_model.field_nodes) <= 500:
                 self.schema_view.expandAll()
             self.schema_view.resizeColumnToContents(0)
         self.schema_view.header().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -1387,11 +1405,13 @@ def edit_json_variable(
     context: Any = None,
     parent: Optional[QWidget] = None,
     apply_theme: bool = True,
+    open_schema: bool = False,
 ) -> JsonEditorResult:
     """Open the visual editor and return the user's save/cancel decision.
 
     A local event loop is used so the function neither starts nor terminates the
-    host application's main Qt event loop.
+    host application's main Qt event loop. With a parent, the editor is modal
+    to its window. Set open_schema to select the schema tab when available.
     """
 
     app = QApplication.instance() or QApplication([])
@@ -1413,9 +1433,14 @@ def edit_json_variable(
         event_loop.quit()
 
     window.finished.connect(finish)
+    if parent is not None:
+        window.setWindowModality(Qt.WindowModal)
+    if open_schema and window.tabs.indexOf(window.schema_view) >= 0:
+        window.tabs.setCurrentWidget(window.schema_view)
     window.show()
     event_loop.exec()
 
+    window.deleteLater()
     if result_holder:
         return result_holder[0]
     return JsonEditorResult(

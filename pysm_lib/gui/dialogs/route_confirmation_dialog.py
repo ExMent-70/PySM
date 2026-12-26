@@ -39,9 +39,18 @@ class RouteConfirmationDialog(QDialog):
 
         screen = self.screen().availableGeometry()
         width = min(640, int(screen.width() * 0.9))
+        max_height = int(screen.height() * 0.8)
+        body = "\n\n".join(f"{i}. {line}" for i, line in enumerate(issues, 1))
+        # QLabel не разрывает длинные имена без пробелов. Если вводный текст
+        # не помещается, прокручиваем его вместе со списком, оставляя кнопки на месте.
+        self.ensurePolished()
+        if layout.minimumSize().width() > width or layout.heightForWidth(width) > max_height // 2:
+            self.summary.hide()
+            body = summary + ("\n\n" + body if body else "")
+            layout.addWidget(icon, 1, 0, Qt.AlignmentFlag.AlignTop)
         self.issues = QTextBrowser()
-        self.issues.setPlainText("\n\n".join(f"{i}. {line}" for i, line in enumerate(issues, 1)))
-        self.issues.setVisible(bool(issues))
+        self.issues.setPlainText(body)
+        self.issues.setVisible(bool(body))
         layout.addWidget(self.issues, 1, 1)
         layout.setRowStretch(1, 1)
 
@@ -60,9 +69,9 @@ class RouteConfirmationDialog(QDialog):
         self.resize(width, layout.heightForWidth(width))
         layout.activate()
         height = layout.heightForWidth(width)
-        if issues:
+        if body:
             document = self.issues.document()
             document.setTextWidth(self.issues.width() - 2 * self.issues.frameWidth())
             list_height = max(self.issues.minimumSizeHint().height(), int(document.size().height()) + 10)
             height += list_height - self.issues.sizeHint().height()
-        self.resize(width, min(height, int(screen.height() * 0.8)))
+        self.resize(width, min(height, max_height))

@@ -90,6 +90,27 @@ class JsonEditorApiTests(unittest.TestCase):
                 widget.close()
         self.app.processEvents()
 
+    def test_open_collapses_all_levels_on_both_tabs(self) -> None:
+        context = make_context()
+        context.set("project", {"cluster_face": {"face_mode": [{"min_cluster_size": 10}]}})
+        editor = create_json_editor("project", context=context)
+        editor.show()
+        for view in (editor.view, editor.schema_view):
+            editor.tabs.setCurrentWidget(view)
+            self.app.processEvents()
+            self.assertIs(editor.tabs.currentWidget(), view)
+            model = view.model()
+            pending = [model.index(row, 0) for row in range(model.rowCount())]
+            self.assertTrue(pending)
+            while pending:
+                index = pending.pop()
+                self.assertFalse(view.isExpanded(index))
+                pending.extend(model.index(row, 0, index) for row in range(model.rowCount(index)))
+            view.expandAll()
+            self.app.processEvents()
+            self.assertTrue(view.isExpanded(model.index(0, 0)))
+            self.assertGreaterEqual(view.columnWidth(0), view.sizeHintForColumn(0))
+
     def test_validation_supports_top_level_and_dotted_json_values(self) -> None:
         context = make_context()
 

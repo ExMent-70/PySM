@@ -3,6 +3,7 @@
 from pydantic import (
     BaseModel,
     Field,
+    JsonValue,
     field_validator,
     model_validator,
     ConfigDict,
@@ -42,14 +43,22 @@ class ContextVariableModel(BaseModel):
     """Модель для одной переменной в контексте коллекции."""
 
     type: ContextVariableType = "string"
-    # --- ИЗМЕНЕНИЕ: value теперь поддерживает List[str] ---
-    value: Optional[Union[str, int, float, bool, dict, List[str]]] = None
+    value: Optional[Union[str, int, float, bool, dict, List[JsonValue]]] = None
     description: Optional[str] = Field(default=None)
     read_only: bool = Field(default=False)
     choices: Optional[List[str]] = Field(
         default=None, description="Список вариантов для типа 'choice'"
     )
     model_config = ConfigDict(validate_assignment=True)
+
+    @field_validator("value")
+    @classmethod
+    def validate_list_items(cls, value, info: ValidationInfo):
+        """Только JSON-массивы могут содержать элементы разных типов."""
+        if isinstance(value, list) and info.data.get("type") != "json":
+            if not all(isinstance(item, str) for item in value):
+                raise ValueError("Ожидается список строк.")
+        return value
 
 
 class ScriptSetEntryValueEnabled(BaseModel):

@@ -74,6 +74,7 @@ class ParameterEditorWidget(QWidget):
     
     # Сигнал испускается при любом изменении данных в таблице (значений, типов, флагов)
     data_changed = Signal()
+    context_json_requested = Signal(str)
 
     def __init__(
         self,
@@ -386,6 +387,14 @@ class ParameterEditorWidget(QWidget):
         desc_item = QTableWidgetItem(meta.description or "")
         self.table.setItem(row, ParamTableColumn.PASSPORT_DESCRIPTION, desc_item)
 
+    def _request_context_json(self, name: str) -> bool:
+        """Оставить текстовый диалог только для доступных для записи скаляров."""
+        variable = self._context_vars[name]
+        if not variable.read_only and variable.value is not None and not isinstance(variable.value, (dict, list)):
+            return False
+        self.context_json_requested.emit(name)
+        return True
+
     def _create_value_editor(self, row: int, name: str, model: Union[ScriptArgMetaDetailModel, ContextVariableModel]):
         """
         Универсальный метод для создания конкретного редактора значения.
@@ -426,6 +435,8 @@ class ParameterEditorWidget(QWidget):
         
         # 2. Создаем редактор через фабрику
         options = {"choices": choices, "allow_context_template": self.mode == EditMode.INSTANCE}
+        if is_context and var_type == "json":
+            options["edit_json"] = lambda: self._request_context_json(name)
         editor = EditorFactory.create_editor(var_type, value, self.editor_context, options)
         
         if editor:

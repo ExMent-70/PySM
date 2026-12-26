@@ -75,6 +75,7 @@
       "save_collection_tooltip": "Save the current collection",
       "collection_passport": "Collection Passport...",
       "refresh_scripts": "Refresh Scripts List",
+      "toggle_scripts": "Show/Hide Available Scripts",
       "toggle_console": "Show/Hide Console",
       "settings": "Settings...",
       "exit": "Exit"
