@@ -21,13 +21,7 @@ try:
     from pysm_lib import pysm_context
     from pysm_lib.pysm_theme_api import set_widget_class
     from pysm_lib.pysm_icons import icons as pysm_icons    
-    try:
-        from pysm_lib.window_state_manager import WindowStateManager
-    except ImportError:
-        try:
-            from pysm_lib.win_state_claster_editor import WindowStateManager
-        except ImportError:
-            WindowStateManager = None
+    from pysm_lib.window_state_manager import WindowStateManager
     IS_MANAGED_RUN = True
 except ImportError:
     IS_MANAGED_RUN = False
