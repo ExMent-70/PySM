@@ -46,8 +46,25 @@ class StudentRoster:
             for variant in variants:
                 self._names.setdefault(_name_key(variant), []).append(student.student_id)
 
+    def name_candidates(self, value: str) -> tuple[str, ...]:
+        """Return distinct roster IDs without guessing between namesakes."""
+        return tuple(dict.fromkeys(self._names.get(_name_key(value), ())))
+
+    def candidates_by_parts(self, surname: str, name: str, patronymic: str = "") -> tuple[str, ...]:
+        """Check the field roles and require an exact patronymic when supplied."""
+        pair = (_name_key(surname), _name_key(name))
+        matches = []
+        for student_id in self.name_candidates(f"{surname} {name}"):
+            student = self.by_id[student_id]
+            if (_name_key(student.surname), _name_key(student.name)) != pair:
+                continue
+            if patronymic and _name_key(student.patronymic) != _name_key(patronymic):
+                continue
+            matches.append(student_id)
+        return tuple(matches)
+
     def resolve_name(self, value: str) -> str | None:
-        candidates = tuple(dict.fromkeys(self._names.get(_name_key(value), ())))
+        candidates = self.name_candidates(value)
         return candidates[0] if len(candidates) == 1 else None
 
 

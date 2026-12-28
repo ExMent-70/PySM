@@ -2,7 +2,7 @@
   "description": "Пакетное удаление фона на RMBG-2.0, Lucida и десяти production-вариантах BiRefNet по профилю из JSON-контекста. Сохраняет PNG, WebP или JPEG, показывает настройки маски, итоговые счётчики и кликабельные ссылки на результаты; поддерживает быстрый и SDMatte HQ refinement и автоматическую загрузку моделей.",
   "category": "Workflow2 / Обработка изображений",
   "author": "PySM | адаптация ComfyUI-RMBG by 1038lab",
-  "version": "2.2026.08.20",
+  "version": "2.2026.12.27",
   "command_line_args_meta": {
     "config_var": {
       "type": "string",

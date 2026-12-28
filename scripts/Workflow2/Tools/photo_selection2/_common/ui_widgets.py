@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QPixmap, QTextOption
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFrame, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
-    QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout,
+    QFrame, QLabel, QPlainTextEdit, QScrollArea, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from pysm_lib.pysm_image_cache import (
@@ -18,7 +18,12 @@ from pysm_lib.pysm_image_cache import (
     ImageRequest,
 )
 
-from .csv_import import suggest_columns
+from pysm_lib.pysm_report_api import DashboardBuilder
+
+from .constants import PHOTO_NUMBER_DIGITS
+from .csv_import import CsvIdentity, CsvTable, import_table, suggest_columns
+from .domain import coalesce_import_entries
+from .roster import StudentRoster
 
 
 class AnswerCheckBox(QCheckBox):
@@ -153,38 +158,159 @@ class SelectedNumbersDialog(QDialog):
 
 
 class CsvMappingDialog(QDialog):
-    def __init__(self, headers: tuple[str, ...], parent=None):
+    """Map CSV fields and preview the exact rows passed to import confirmation."""
+
+    def __init__(self, table: CsvTable, roster: StudentRoster, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Сопоставление столбцов CSV")
+        self.resize(850, 570)
+        self.table = table
+        self.roster = roster
+        fields, numbers = suggest_columns(table.headers)
         layout = QVBoxLayout(self)
-        identity, numbers = suggest_columns(headers)
-        layout.addWidget(QLabel("Столбец с student_id или ФИО:"))
-        self.identity_combo = QComboBox()
-        self.identity_combo.addItems(headers)
-        if identity:
-            self.identity_combo.setCurrentText(identity)
-        layout.addWidget(self.identity_combo)
-        layout.addWidget(QLabel("Столбцы с номерами фотографий:"))
-        self.number_list = QListWidget()
-        for header in headers:
-            item = QListWidgetItem(header)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Checked if header in numbers else Qt.CheckState.Unchecked
-            )
-            self.number_list.addItem(item)
-        layout.addWidget(self.number_list)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
+        body = QHBoxLayout()
+        layout.addLayout(body, 1)
+        left = QVBoxLayout()
+        body.addLayout(left, 5)
+        group = QGroupBox("Идентификация ученика")
+        left.addWidget(group)
+        self.form = QFormLayout(group)
+        self.form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.mode = QComboBox()
+        self.mode.addItem("По student_id", "id")
+        self.mode.addItem("ФИО в одном столбце", "full")
+        self.mode.addItem("ФИО в отдельных столбцах", "parts")
+        self.form.addRow("Способ", self.mode)
+        self.fields = {}
+        for key, label in (("id", "student_id"), ("full", "ФИО"), ("surname", "Фамилия"),
+                           ("name", "Имя"), ("patronymic", "Отчество")):
+            combo = QComboBox()
+            combo.addItem("Не использовать" if key == "patronymic" else "Выберите столбец", "")
+            for header in table.headers:
+                if header:
+                    combo.addItem(header, header)
+            combo.setCurrentIndex(combo.findData(fields[key]))
+            self.fields[key] = combo
+            self.form.addRow(label, combo)
+        default = "id" if fields["id"] else "full" if fields["full"] else "parts"
+        self.mode.setCurrentIndex(self.mode.findData(default))
+        self.example = QLabel()
+        self.example.setTextFormat(Qt.TextFormat.PlainText)
+        self.example.setWordWrap(True)
+        self.form.addRow("Пример", self.example)
+
+        photos = QGroupBox("Столбцы с номерами фотографий")
+        left.addWidget(photos, 1)
+        photo_layout = QVBoxLayout(photos)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        # Qt cannot load inline SVG data URLs in QSS. Only supply the mark here.
+        mark = Path(__file__).parent / "resources" / "csv_check.svg"
+        content.setStyleSheet(f'QCheckBox::indicator:checked {{ image: url("{mark.as_posix()}"); }}')
+        checks = QVBoxLayout(content)
+        checks.setContentsMargins(4, 4, 4, 4)
+        checks.setSpacing(6)
+        self.number_checks: dict[str, QCheckBox] = {}
+        for header in table.headers:
+            if not header:
+                continue
+            # Keep CSV headers literal even when Qt would interpret '&' as a mnemonic.
+            check = QCheckBox(header.replace("&", "&&"))
+            check.setChecked(header in numbers)
+            self.number_checks[header] = check
+            checks.addWidget(check)
+        checks.addStretch()
+        scroll.setWidget(content)
+        photo_layout.addWidget(scroll)
+        self.preview = QTextBrowser()
+        self.preview.setOpenLinks(False)
+        body.addWidget(self.preview, 6)
+        buttons = QDialogButtonBox()
+        self.import_button = buttons.addButton("Импорт", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.mode.currentIndexChanged.connect(self._refresh_preview)
+        for combo in self.fields.values():
+            combo.currentIndexChanged.connect(self._refresh_preview)
+        for check in self.number_checks.values():
+            check.toggled.connect(self._refresh_preview)
+        self._refresh_preview()
 
-    def mapping(self) -> tuple[str, list[str]]:
-        columns = [
-            self.number_list.item(index).text()
-            for index in range(self.number_list.count())
-            if self.number_list.item(index).checkState() == Qt.CheckState.Checked
-        ]
-        return self.identity_combo.currentText(), columns
+    def _refresh_preview(self):
+        """Recalculate in memory. Never use identity fields as photo sources."""
+        mode = self.mode.currentData()
+        visible = ("surname", "name", "patronymic") if mode == "parts" else (mode,)
+        for key, combo in self.fields.items():
+            self.form.setRowVisible(combo, key in visible)
+        identity = CsvIdentity(mode, *(self.fields[key].currentData() for key in visible))
+        first = next((row for row in self.table.rows if any(row.values())), {})
+        example = " ".join(first[col] for col in identity.columns if first.get(col))
+        self.example.setText(example or "—")
+        columns = []
+        for header, check in self.number_checks.items():
+            check.setHidden(header in identity.columns)
+            if not check.isHidden() and check.isChecked():
+                columns.append(header)
+        self.entries, self.unresolved = [], []
+        report = DashboardBuilder()
+        report.add_header_boxed("Предварительная проверка")
+        try:
+            entries, self.unresolved = import_table(
+                self.table, self.roster, identity, columns,
+                min_digits=PHOTO_NUMBER_DIGITS, max_digits=PHOTO_NUMBER_DIGITS,
+            )
+        except ValueError as error:
+            report.parts.append(f"<p>{escape(str(error))}</p>")
+        else:
+            self.entries = coalesce_import_entries(entries)
+            self._preview_report(report, entries, columns)
+        self.preview.setHtml(report.get_html())
+        self.import_button.setEnabled(bool(self.entries))
+
+    def _preview_report(self, report, rows, columns):
+        """Separate raw row counts from unique students and assignments to apply."""
+        ambiguous = sum(bool(item["candidates"]) for item in self.unresolved)
+        missing = len(self.unresolved) - ambiguous
+        extracted = sum(len(entry.selected_numbers) for entry in rows)
+        extracted += sum(len(item["selected_numbers"]) for item in self.unresolved)
+        assignments = sum(len(entry.selected_numbers) for entry in self.entries)
+        empty = sum(not entry.selected_numbers for entry in self.entries)
+        theme = report.theme
+        metrics = (
+            ("Строк с данными", len(rows) + len(self.unresolved), theme.text_main),
+            ("Столбцов фотографий", len(columns), theme.text_main),
+            ("Извлечено номеров", extracted, theme.text_main),
+            ("Неоднозначных строк", ambiguous, theme.error),
+            ("Строк без совпадения", missing, theme.error),
+            ("Учеников к импорту", len(self.entries), theme.ok),
+            ("Назначений к импорту", assignments, theme.ok),
+        )
+        report.parts.append('<table width="100%" cellspacing="0" cellpadding="4">')
+        for i, (label, value, accent) in enumerate(metrics):
+            bg = theme.bg_alt if i % 2 else theme.bg_base
+            color = accent if value else theme.text_main
+            report.parts.append(f'<tr bgcolor="{bg}" style="color:{theme.text_main}">'
+                                f'<td>{label}</td><td align="right"><b style="color:{color}">{value}</b></td></tr>')
+        report.parts.append("</table>")
+        if empty:
+            report.parts.append(f"<p><b>Пустых ответов — {empty}.</b> При замене прежние номера "
+                                "этих учеников будут удалены.</p>")
+        if self.unresolved:
+            report.add_header_boxed("Строки, которые не будут импортированы")
+            for item in self.unresolved:
+                person = escape(item["source_person"] or "Без имени")
+                candidates = ", ".join(item["candidates"])
+                numbers = ", ".join(item["selected_numbers"]) or "Пустой ответ"
+                report.parts.append(f'<p><b>Строка {item["row"]} · {person}</b><br>'
+                                    f'{escape(item["reason"])}<br>{numbers}'
+                                    + (f"<br>Кандидаты — {escape(candidates)}" if candidates else "") + "</p>")
+        if self.entries:
+            report.add_header_boxed("Выбор учеников")
+            for entry in self.entries:
+                person = self.roster.by_id[entry.student_id].display_name
+                numbers = ", ".join(entry.selected_numbers) or "Пустой ответ"
+                report.parts.append(f"<p><b>{escape(person)}</b> · {entry.student_id}<br>{numbers}</p>")

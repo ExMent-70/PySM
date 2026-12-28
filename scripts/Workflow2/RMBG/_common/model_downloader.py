@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
+import re
+import ssl
+import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .config_schema import ModelName, SDMatteVariant
 from .manifests import load_models_lock
@@ -43,6 +49,7 @@ class SDMatteEnsureResult:
 
 
 HttpGet = Callable[..., Any]
+logger = logging.getLogger(__name__)
 
 
 def ensure_model_files(
@@ -82,42 +89,11 @@ def ensure_model_files(
             f"Download manifest модели '{model_id.value}' заполнен не полностью."
         )
 
-    if http_get is None:
-        try:
-            import requests
-        except ImportError as exc:
-            raise ModelDownloadError(
-                "Для автоматического скачивания моделей требуется пакет requests."
-            ) from exc
-        http_get = requests.get
-
-    downloaded: list[str] = []
-    files.model_dir.mkdir(parents=True, exist_ok=True)
-    for filename in missing:
-        metadata = metadata_by_name.get(filename)
-        if not isinstance(metadata, dict):
-            raise ModelDownloadError(
-                f"В download manifest отсутствует файл '{filename}'."
-            )
-        expected_hash = str(metadata.get("sha256") or "").casefold()
-        expected_size = int(metadata.get("size") or 0)
-        if len(expected_hash) != 64 or expected_size <= 0:
-            raise ModelDownloadError(
-                f"Для файла '{filename}' не зафиксированы SHA-256 и размер."
-            )
-        url = (
-            f"https://huggingface.co/{repository}/resolve/{revision}/"
-            f"{quote(filename)}"
-        )
-        _download_file(
-            url=url,
-            destination=by_name[filename],
-            expected_hash=expected_hash,
-            expected_size=expected_size,
-            progress_factory=progress_factory,
-            http_get=http_get,
-        )
-        downloaded.append(filename)
+    _download_missing(
+        missing, by_name, metadata_by_name,
+        repository=repository, revision=revision, label=descriptor.display_name,
+        progress_factory=progress_factory, http_get=http_get,
+    )
 
     try:
         verify_model_files(model_id, files)
@@ -125,7 +101,138 @@ def ensure_model_files(
         raise ModelDownloadError(
             "Скачанные файлы не прошли итоговую проверку модели."
         ) from exc
-    return ModelEnsureResult(files=files, downloaded=tuple(downloaded))
+    return ModelEnsureResult(files=files, downloaded=missing)
+
+
+def _model_session():
+    """Use system roots alongside Requests' CA bundle for this download only."""
+    import requests
+
+    context = ssl.create_default_context()
+
+    class SystemTrustAdapter(requests.adapters.HTTPAdapter):
+        def build_connection_pool_key_attributes(self, request, verify, cert=None):
+            host, options = super().build_connection_pool_key_attributes(request, verify, cert)
+            # Respect an explicit REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE.
+            if verify is True:
+                options["ssl_context"] = context
+            return host, options
+
+    session = requests.Session()
+    session.mount("https://", SystemTrustAdapter())
+    return session
+
+
+def _download_sources(url: str) -> tuple[str, ...]:
+    """Only mirror raw GitHub files from the same immutable SDMatte commit."""
+    match = re.fullmatch(
+        r"https://raw\.githubusercontent\.com/1038lab/ComfyUI-RMBG/"
+        r"([0-9a-f]{40})/(models/SDMatte/[\w/]+\.py)",
+        url,
+    )
+    if not match:
+        return (url, url, url)
+    commit, path = match.groups()
+    return (
+        url,
+        f"https://api.github.com/repos/1038lab/ComfyUI-RMBG/contents/{path}?ref={commit}",
+        f"https://cdn.jsdelivr.net/gh/1038lab/ComfyUI-RMBG@{commit}/{path}",
+    )
+
+
+def _download_missing(
+    missing: tuple[str, ...],
+    paths: dict[str, Path],
+    metadata: dict[str, Any],
+    *,
+    repository: str,
+    revision: str,
+    label: str,
+    progress_factory: ProgressFactory | None,
+    http_get: HttpGet | None,
+    allow_runtime_urls: bool = False,
+) -> None:
+    """Share one verified HTTPS session across the missing files of a model."""
+    with ExitStack() as stack:
+        if http_get is None:
+            try:
+                http_get = stack.enter_context(_model_session()).get
+            except ImportError as exc:
+                raise ModelDownloadError(
+                    "Для автоматического скачивания моделей требуется пакет requests."
+                ) from exc
+        for name in missing:
+            entry = metadata.get(name)
+            if not isinstance(entry, dict):
+                raise ModelDownloadError(f"В download manifest отсутствует файл '{name}'.")
+            if len(str(entry.get("sha256") or "")) != 64 or int(entry.get("size") or 0) <= 0:
+                raise ModelDownloadError(
+                    f"Для файла '{name}' не зафиксированы SHA-256 и размер."
+                )
+            # Only SDMatte pins runtime scripts outside its Hugging Face repository.
+            url = entry.get("url") if allow_runtime_urls else None
+            _download_with_retries(
+                url or f"https://huggingface.co/{repository}/resolve/{revision}/{quote(name)}",
+                paths[name], entry, progress_factory, http_get, label=label,
+            )
+
+
+def _download_with_retries(
+    url: str,
+    destination: Path,
+    metadata: dict[str, Any],
+    progress_factory: ProgressFactory | None,
+    http_get: HttpGet,
+    *,
+    label: str,
+) -> None:
+    """Restart interrupted transfers, never retry integrity or filesystem errors."""
+    from requests import exceptions as network
+
+    sources = _download_sources(url)
+    for attempt, source in enumerate(sources):
+        host = urlsplit(source).hostname
+        get = http_get
+        if host == "api.github.com":
+            get = partial(http_get, headers={"Accept": "application/vnd.github.raw+json"})
+        try:
+            _download_file(
+                url=source,
+                destination=destination,
+                expected_hash=str(metadata.get("sha256") or "").casefold(),
+                expected_size=int(metadata.get("size") or 0),
+                progress_factory=progress_factory,
+                http_get=get,
+            )
+            return
+        except ModelDownloadError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, network.SSLError):
+                raise ModelDownloadError(
+                    f"{label}: ошибка TLS для {host} ({destination.name}). "
+                    "Проверьте доверенные сертификаты и настройки прокси."
+                ) from exc
+            if isinstance(cause, network.HTTPError):
+                status = cause.response.status_code
+                if status not in (408, 429, 500, 502, 503, 504) and not (
+                    host == "api.github.com" and status == 403
+                ):
+                    raise
+                reason = f"HTTP {status}"
+            elif isinstance(cause, (network.ConnectionError, network.Timeout, network.ChunkedEncodingError)):
+                reason = type(cause).__name__
+            else:
+                raise
+            if attempt + 1 == len(sources):
+                raise ModelDownloadError(
+                    f"{label}: не удалось скачать {destination.name} за {len(sources)} попытки "
+                    f"({host}, {reason}). Повторите запуск для загрузки недостающих файлов."
+                ) from exc
+            logger.warning(
+                "%s: %s на %s при загрузке %s. Следующая попытка через %s.",
+                label, reason, host, destination.name, urlsplit(sources[attempt + 1]).hostname,
+            )
+            time.sleep(2 ** attempt)
 
 
 def ensure_sdmatte_files(
@@ -154,44 +261,19 @@ def ensure_sdmatte_files(
         raise ModelDownloadError(f"Не описаны веса SDMatte: {weight_name}")
     required_metadata[weight_name] = weight_metadata
 
-    if http_get is None:
-        try:
-            import requests
-        except ImportError as exc:
-            raise ModelDownloadError(
-                "Для автоматического скачивания SDMatte требуется requests."
-            ) from exc
-        http_get = requests.get
-
     by_name = files.by_relative_path()
     _verify_pinned_paths(by_name, required_metadata, require_all=False)
     missing = tuple(name for name, path in by_name.items() if not path.is_file())
-    downloaded: list[str] = []
-    repository = str(lock.get("repository") or "")
-    revision = str(lock.get("revision") or "")
-    for relative_path in missing:
-        file_metadata = required_metadata.get(relative_path)
-        if not isinstance(file_metadata, dict):
-            raise ModelDownloadError(
-                f"В SDMatte manifest отсутствует '{relative_path}'."
-            )
-        url = str(file_metadata.get("url") or "")
-        if not url:
-            url = (
-                f"https://huggingface.co/{repository}/resolve/{revision}/"
-                f"{quote(relative_path)}"
-            )
-        _download_file(
-            url=url,
-            destination=by_name[relative_path],
-            expected_hash=str(file_metadata.get("sha256") or "").casefold(),
-            expected_size=int(file_metadata.get("size") or 0),
-            progress_factory=progress_factory,
-            http_get=http_get,
-        )
-        downloaded.append(relative_path)
+    if not missing:
+        return SDMatteEnsureResult(files=files, downloaded=())
+    _download_missing(
+        missing, by_name, required_metadata,
+        repository=str(lock.get("repository") or ""), revision=str(lock.get("revision") or ""),
+        label="SDMatte", progress_factory=progress_factory, http_get=http_get,
+        allow_runtime_urls=True,
+    )
     _verify_pinned_paths(by_name, required_metadata, require_all=True)
-    return SDMatteEnsureResult(files=files, downloaded=tuple(downloaded))
+    return SDMatteEnsureResult(files=files, downloaded=missing)
 
 
 def _verify_pinned_paths(

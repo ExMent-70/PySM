@@ -3,10 +3,10 @@ from __future__ import annotations
 import copy
 import sys
 from pathlib import Path
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QLibraryInfo, QSize, Qt, QTranslator
 from PySide6.QtGui import QColor, QBrush
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QApplication, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
     QMessageBox, QPushButton, QMenu, QSplitter, QTableWidget, QTableWidgetItem,
     QTextBrowser, QVBoxLayout, QWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
 )
@@ -24,7 +24,7 @@ from ..._common.window_base import WindowBase, run_window
 from ..._common.import_reports import ImportReportMixin
 from ..._common.ai_import import create_ai_import_request
 from ..._common.constants import PHOTO_NUMBER_DIGITS
-from ..._common.csv_import import import_personal_file, import_table, read_csv_table, read_personal_numbers
+from ..._common.csv_import import import_personal_file, read_csv_table, read_personal_numbers
 from ..._common.domain import ImportEntry, coalesce_import_entries
 from ..._common.number_parser import parse_manual_numbers
 from ..._common.roster import load_roster
@@ -389,7 +389,7 @@ class ImportWindow(ImportReportMixin, WindowBase):
             self,
             "Применить импорт",
             f"Будет обновлено учеников: {len(entries)}.\n"
-            f"Не разрешено строк: {len(unresolved)}.\n\n{preview}\n\n"
+            f"Строк без однозначного совпадения: {len(unresolved)}.\n\n{preview}\n\n"
             "Да — заменить выбор затронутых учеников.\nНет — добавить номера.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
         )
@@ -417,22 +417,18 @@ class ImportWindow(ImportReportMixin, WindowBase):
         )
 
     def import_csv(self):
+        """Apply the reviewed CSV result only after both dialogs are confirmed."""
         filename, _ = QFileDialog.getOpenFileName(self, "Открыть CSV", "", "CSV (*.csv);;Все файлы (*)")
         if not filename:
             return
         try:
             table = read_csv_table(Path(filename))
-            dialog = CsvMappingDialog(table.headers, self)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return
-            identity, columns = dialog.mapping()
-            entries, unresolved = import_table(
-                table, self.roster, identity, columns,
-                min_digits=PHOTO_NUMBER_DIGITS,
-                max_digits=PHOTO_NUMBER_DIGITS,
-                pad_to_digits=0,
-            )
-            self._apply_entries(entries, "csv", unresolved)
+            dialog = CsvMappingDialog(table, self.roster, self)
+            try:
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    self._apply_entries(dialog.entries, "csv", dialog.unresolved)
+            finally:
+                dialog.deleteLater()
         except Exception as exc:
             self._show_import_result([], [], source="csv", status=f"Ошибка: {exc}")
             QMessageBox.critical(self, "Ошибка CSV", str(exc))
@@ -478,7 +474,36 @@ class ImportWindow(ImportReportMixin, WindowBase):
         return self._save_document(show_message=True)
 
 
+class _RussianDialogs(QTranslator):
+    """Translate Qt dialogs and keep Russian buttons in minimal Qt installations."""
+
+    _buttons = {
+        "OK": "ОК", "Cancel": "Отмена", "Close": "Закрыть", "Open": "Открыть",
+        "Yes": "Да", "No": "Нет", "Save": "Сохранить", "Discard": "Не сохранять",
+    }
+
+    def translate(self, context, sourceText, disambiguation=None, n=-1):
+        if context in ("QPlatformTheme", "QDialogButtonBox", "QFileDialog"):
+            label = self._buttons.get(sourceText.lstrip("&"))
+            if label:
+                return ("&" if sourceText.startswith("&") else "") + label
+        if context == "QFileDialog":
+            # Some versions of qtbase_ru omit the mnemonics used by QFileDialog.
+            if sourceText == "&Look in:":
+                return "&Папка:"
+            if sourceText == "Files of &type:":
+                return "&Тип файлов:"
+        return super().translate(context, sourceText, disambiguation, n) or None
+
+
 def run_application(config):
-    """Print the workflow heading only when actually starting the window."""
+    """Limit the Qt translation to this stage, including its startup errors."""
     print("<b>ОБРАБОТКА СПИСКА ВЫБРАННЫХ ФОТОГРАФИЙ</b>", flush=True)
-    return run_window(ImportWindow, config)
+    app = QApplication.instance() or QApplication(sys.argv)
+    translator = _RussianDialogs()
+    translator.load("qtbase_ru", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))
+    app.installTranslator(translator)
+    try:
+        return run_window(ImportWindow, config)
+    finally:
+        app.removeTranslator(translator)

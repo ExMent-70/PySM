@@ -43,9 +43,10 @@ from photo_selection2._common import assignment_core as core
 from photo_selection2._common import copy_service, workers, window_base
 from photo_selection2._common.ai_import import validate_ai_response
 from photo_selection2._common.config import make_parser
-from photo_selection2._common.csv_import import read_csv_table, import_table, import_personal_file
+from photo_selection2._common.csv_import import CsvIdentity, read_csv_table, import_table, import_personal_file
+from photo_selection2._common.ui_widgets import CsvMappingDialog
 from photo_selection2._common.domain import SelectionDocument, ImportEntry
-from photo_selection2._common.roster import load_roster
+from photo_selection2._common.roster import StudentRecord, StudentRoster, load_roster
 from photo_selection2._common.storage import load_document, save_document
 from photo_selection2._common.signatures import file_signature
 from photo_selection2._common.student_location_table import PHOTOS_ROLE, StudentLocationTable
@@ -515,6 +516,187 @@ class StageTests(unittest.TestCase):
         personal = self.root / "Иванова Анна.csv"
         personal.write_text("901256\n901270\n", encoding="utf-8")
         self.assertEqual(import_personal_file(personal, self.roster, min_digits=6, max_digits=6).student_id, "A7K3-S001")
+
+    def csv_dialog(self, content, roster=None):
+        """Create the mapping dialog against a temporary CSV and a test roster."""
+        path = self.root / "table.csv"
+        path.write_text(content, encoding="utf-8")
+        dialog = CsvMappingDialog(read_csv_table(path), roster or self.roster)
+        self.addCleanup(dialog.close)
+        return dialog
+
+    def test_csv_multiline_numbers_keep_separate_values(self):
+        for delimiter in (";", ",", "\t"):
+            with self.subTest(delimiter=delimiter):
+                header = delimiter.join(["Фамилия", "Имя", "@portrait"])
+                row = delimiter.join(["Иванова", "Анна", '"901256\n001234"'])
+                dialog = self.csv_dialog(f"{header}\n{row}\n")
+                self.assertEqual(dialog.table.delimiter, delimiter)
+                self.assertEqual(dialog.entries[0].selected_numbers, ("901256", "001234"))
+
+    def test_csv_split_preview_auto_columns_and_live_changes(self):
+        dialog = self.csv_dialog(
+            "Имя;Отчество;Фамилия;@group_photo_01;@portrait;Цитата;Номер заказа\n"
+            "Анна;;Иванова;901256;901270;123456;789123\n"
+            "Анна;;Иванова;901256;001234;;\n"
+        )
+        self.assertEqual(dialog.mode.currentData(), "parts")
+        self.assertEqual(dialog.example.text(), "Иванова Анна")
+        self.assertEqual(len(dialog.entries), 1)
+        self.assertEqual(dialog.entries[0].selected_numbers, ("901256", "901270", "001234"))
+        self.assertTrue(dialog.import_button.isEnabled())
+        checks = dialog.number_checks
+        self.assertTrue(checks["Имя"].isHidden())
+        checks["@portrait"].click()
+        self.assertEqual(dialog.entries[0].selected_numbers, ("901256",))
+        name = dialog.fields["name"]
+        name.setCurrentIndex(name.findData("Фамилия"))
+        self.assertFalse(dialog.import_button.isEnabled())
+        self.assertIn("разные столбцы", dialog.preview.toPlainText())
+        name.setCurrentIndex(name.findData("Имя"))
+        checks["@group_photo_01"].click()
+        self.assertFalse(dialog.import_button.isEnabled())
+        self.assertEqual(dialog.entries, [])
+
+    def test_csv_photo_checkboxes_follow_theme_and_keep_header_text(self):
+        dialog = self.csv_dialog("ФИО;@A&B;@portrait\nИванова Анна;901256;901270\n")
+        dialog.show()
+        check = dialog.number_checks["@A&B"]
+        for color in ("#b5227a", "#22aaee"):
+            dialog.setStyleSheet(
+                f"QCheckBox::indicator:checked {{ background: {color}; width: 16px; height: 16px; }}"
+            )
+            self.app.processEvents()
+            image = check.grab().toImage()
+            scale = image.devicePixelRatio()
+            self.assertEqual(image.pixelColor(round(4 * scale), image.height() // 2 - round(4 * scale)).name(), color)
+            self.assertTrue(any(
+                image.pixelColor(x, y).name() == "#ffffff"
+                for x in range(round(4 * scale), round(12 * scale))
+                for y in range(image.height() // 2, image.height() // 2 + round(5 * scale))
+            ), "Не видна галочка выбранного столбца")
+        QTest.mouseClick(check, Qt.MouseButton.LeftButton, pos=QPoint(8, check.height() // 2))
+        self.assertEqual(dialog.entries[0].selected_numbers, ("901270",))
+        QTest.keyClick(check, Qt.Key.Key_Space)
+        self.assertEqual(dialog.entries[0].selected_numbers, ("901256", "901270"))
+
+    def test_csv_split_namesakes_patronymic_and_incomplete_fields(self):
+        roster = StudentRoster(self.root / "sample.list", "A7K3", [
+            StudentRecord("A7K3-S001", "Семёнов", "Пётр", "Иванович"),
+            StudentRecord("A7K3-S002", "Семенов", "Петр", "Петрович"),
+            StudentRecord("A7K3-S003", "Семёнов", "Иван", "Петрович"),
+        ])
+        dialog = self.csv_dialog(
+            "Фамилия;Имя;Отчество;Фото\n"
+            "СЕМЕНОВ; пётр ;Иванович;901256\n"
+            "Семенов;Петр;;901270\n"
+            "Семенов;Иван;Иванович;901280\n"
+            "Семенов;;;901281\n"
+            "Иван;Семенов;;901282\n"
+            "Семенов;Иван;;901283\n"
+            ";;;901284\n", roster)
+        self.assertEqual([entry.student_id for entry in dialog.entries], ["A7K3-S001", "A7K3-S003"])
+        self.assertEqual([item["row"] for item in dialog.unresolved], [3, 4, 5, 6, 8])
+        self.assertEqual(dialog.unresolved[0]["candidates"], ["A7K3-S001", "A7K3-S002"])
+        self.assertIn("Отчество не совпадает", dialog.preview.toPlainText())
+        self.assertIn("Не заполнена фамилия или имя", dialog.preview.toPlainText())
+        dialog.fields["patronymic"].setCurrentIndex(0)
+        self.assertEqual(len(dialog.entries), 1)
+        self.assertEqual(dialog.entries[0].student_id, "A7K3-S003")
+        self.assertEqual(dialog.entries[0].selected_numbers, ("901280", "901283"))
+
+    def test_csv_strict_id_full_name_and_manual_mapping(self):
+        dialog = self.csv_dialog("student_id;ФИО;Фото\nИванова Анна;Анна Иванова;901256\n")
+        self.assertEqual(dialog.mode.currentData(), "id")
+        self.assertFalse(dialog.import_button.isEnabled())
+        self.assertIn("student_id не найден", dialog.preview.toPlainText())
+        dialog.mode.setCurrentIndex(dialog.mode.findData("full"))
+        self.assertEqual(dialog.entries[0].student_id, "A7K3-S001")
+        self.assertTrue(dialog.import_button.isEnabled())
+        dialog = self.csv_dialog("Код;Кадры\nA7K3-S002;901270\n")
+        dialog.mode.setCurrentIndex(dialog.mode.findData("id"))
+        field = dialog.fields["id"]
+        field.setCurrentIndex(field.findData("Код"))
+        self.assertEqual(dialog.entries[0].student_id, "A7K3-S002")
+
+    def test_csv_duplicate_headers_and_overlapping_fields(self):
+        with self.assertRaisesRegex(ValueError, "повторяется заголовок"):
+            self.csv_dialog("Имя;Имя;Фото\nАнна;Иванова;901256\n")
+        dialog = self.csv_dialog("ФИО;Фото\nИванова Анна;\n")
+        self.assertEqual(dialog.mode.currentData(), "full")
+        self.assertIn("Пустых ответов", dialog.preview.toPlainText())
+        with self.assertRaisesRegex(ValueError, "нельзя использовать"):
+            import_table(dialog.table, self.roster, CsvIdentity("full", "ФИО"), ["ФИО"],
+                         min_digits=6, max_digits=6)
+
+    def test_csv_preview_and_confirmation_do_not_write_selection(self):
+        from PySide6.QtWidgets import QFileDialog
+
+        self.document.apply("A7K3-S002", ["901270"], source="manual")
+        save_document(self.selection, self.document)
+        before = self.selection.read_bytes()
+        window = self.open_window(ImportWindow)
+        path = self.root / "table.csv"
+        path.write_text("Фамилия;Имя;@portrait\nИванова;Анна;901270\nПетров;;901256\n", encoding="utf-8")
+        students = window.document.students
+        original = {key: list(record.selected_numbers) for key, record in students.items()}
+
+        def close_mapping():
+            dialog = QApplication.activeModalWidget()
+            if isinstance(dialog, CsvMappingDialog) and dialog.import_button.isEnabled():
+                dialog.import_button.click()
+            elif dialog:
+                dialog.reject()
+
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")), \
+             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel) as confirm:
+            QTimer.singleShot(0, lambda: QApplication.activeModalWidget().reject())
+            window.import_csv()
+            confirm.assert_not_called()
+            QTimer.singleShot(0, close_mapping)
+            window.import_csv()
+            confirm.assert_called_once()
+            self.assertEqual({key: record.selected_numbers for key, record in students.items()}, original)
+            confirm.return_value = QMessageBox.StandardButton.Yes
+            QTimer.singleShot(0, close_mapping)
+            window.import_csv()
+        self.assertEqual(students["A7K3-S001"].selected_numbers, ["901270"])
+        self.assertEqual(students["A7K3-S002"].selected_numbers, original["A7K3-S002"])
+        self.assertEqual(self.selection.read_bytes(), before)
+
+    def test_selection_import_russian_dialogs_are_scoped_to_the_stage(self):
+        from PySide6.QtWidgets import QDialogButtonBox, QFileDialog
+        from pysm_lib.gui.ai.manual_json_dialog import AiJsonDialog
+
+        def labels(widget):
+            return {button.text().replace("&", "") for button in widget.buttons()}
+
+        def check_dialogs(window_type, config):
+            window = self.open_window(window_type, config)
+            questions = []
+
+            def cancel_import():
+                dialog = self.app.activeModalWidget()
+                questions.append(labels(dialog))
+                dialog.button(QMessageBox.StandardButton.Cancel).click()
+
+            QTimer.singleShot(10, cancel_import)
+            window._apply_entries([ImportEntry("A7K3-S001", ("901270",))], "csv")
+            self.assertEqual(questions, [{"Да", "Нет", "Отмена"}])
+            self.assertEqual(window.document.students["A7K3-S001"].selected_numbers, ["901256"])
+            editor = import_app.SelectedNumbersDialog("Иванова Анна", "", window)
+            self.assertEqual(labels(editor.findChild(QDialogButtonBox)), {"ОК", "Отмена"})
+            ai = AiJsonDialog(import_app.create_ai_import_request(window.roster), window)
+            self.assertEqual(labels(ai.findChild(QDialogButtonBox)), {"Закрыть"})
+            files = QFileDialog(window)
+            files.setOption(QFileDialog.Option.DontUseNativeDialog)
+            self.assertEqual(labels(files.findChild(QDialogButtonBox)), {"Открыть", "Отмена"})
+            return 0
+
+        before = self.app.translate("QPlatformTheme", "Cancel")
+        with patch.object(import_app, "run_window", side_effect=check_dialogs):
+            self.assertEqual(import_app.run_application(self.config()), 0)
+        self.assertEqual(self.app.translate("QPlatformTheme", "Cancel"), before)
 
     def test_csv_ui_import_and_repeated_entries(self):
         window = self.open_window(ImportWindow)
