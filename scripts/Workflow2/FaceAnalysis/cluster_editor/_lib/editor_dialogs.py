@@ -655,7 +655,7 @@ CREATE_CLUSTER_RESULT = 2  # Отдельно от QDialog.DialogCode.Accepted �
 class ClusterSelectionDialog(QDialog):
     """Выбор существующего кластера с теми же карточками, что в редакторе."""
 
-    ICON_SIZE_KEY = 'sys_script_settings.claster_editor.icon_size'
+    ICON_SIZE_KEY = 'sys_script_settings.cluster_editor.icon_size'
     ICON_SIZE_MIN = 32
     ICON_SIZE_MAX = 280
     ICON_SIZE_DEFAULT = 180

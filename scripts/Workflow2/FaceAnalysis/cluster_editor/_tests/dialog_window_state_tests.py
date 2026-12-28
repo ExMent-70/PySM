@@ -1,5 +1,6 @@
 """Проверка структурированного сохранения окон редактора."""
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -24,7 +25,9 @@ class DialogWindowStateTests(unittest.TestCase):
 
     def test_nested_dialog_saves_and_restores_at_separate_key(self):
         root = QWidget()
-        root.win_state_var_name = 'win_state.claster_editor'
+        passport = Path(__file__).resolve().parents[1] / 'script_passport.json'
+        root.win_state_var_name = json.loads(passport.read_text(encoding='utf-8'))[
+            'command_line_args_meta']['ce_win_state_var_name']['default']
         viewer = QDialog(root)
         context = mock.Mock()
         context.get_structured.return_value = {'geometry': 'previous'}
@@ -34,11 +37,11 @@ class DialogWindowStateTests(unittest.TestCase):
             dialog = QDialog(viewer)
             bind_dialog_state(dialog, 'similar_faces')
             context.get_structured.assert_called_once_with(
-                'win_state.claster_editor.dialogs.similar_faces', {})
+                'win_state.cluster_editor.dialogs.similar_faces', {})
             manager.restore_state.assert_called_once_with(dialog, {'geometry': 'previous'})
             dialog.reject()
             context.set_structured.assert_called_once_with(
-                'win_state.claster_editor.dialogs.similar_faces',
+                'win_state.cluster_editor.dialogs.similar_faces',
                 {'geometry': 'new', 'window_mode': 'normal'})
         root.close()
 

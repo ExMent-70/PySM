@@ -154,8 +154,8 @@ class ContextAssignmentTests(unittest.TestCase):
         required = 2 * QFontMetrics(font).lineSpacing()
         self.assertGreaterEqual(dialog.cluster_delegate._name_height(), required)
         dialog.reject()
-        self.context.get_structured.assert_called_with('sys_script_settings.claster_editor.icon_size')
-        self.context.set_structured.assert_called_with('sys_script_settings.claster_editor.icon_size', 32)
+        self.context.get_structured.assert_called_with('sys_script_settings.cluster_editor.icon_size')
+        self.context.set_structured.assert_called_with('sys_script_settings.cluster_editor.icon_size', 32)
         self.context.get_structured.return_value = 32
         reopened = ClusterSelectionDialog(window)
         self.assertEqual(reopened.size_slider.value(), 32)

@@ -151,6 +151,7 @@ class GuiImagePipelineTests(unittest.TestCase):
             self.context.get_structured.return_value = {'search_bar': 'Бета'}
             window = MainWindow(working, None, 'location', 1, '', '', roster)
             window.show()
+            self.context.get_structured.assert_any_call('sys_script_settings.cluster_editor.filters')
             self.assertTrue(_wait_until(lambda: window.data_load_thread is None and window.active_cluster_id is not None))
             self.assertEqual(window.cluster_list_widget.currentItem().data(Qt.ItemDataRole.UserRole)['name'], 'Бета')
             self.assertFalse(window.cluster_list_widget.currentItem().isHidden())

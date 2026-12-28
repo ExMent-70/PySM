@@ -84,7 +84,7 @@ except ImportError as e:
     sys.exit(1)
 
 logger = logging.getLogger(__name__)
-FILTER_SETTINGS_CONTEXT_KEY = "sys_script_settings.claster_editor.filters"
+FILTER_SETTINGS_CONTEXT_KEY = "sys_script_settings.cluster_editor.filters"
 
 _PHOTO_TYPE_LABELS = {"portrait": "Портрет", "group": "Групповое фото"}
 

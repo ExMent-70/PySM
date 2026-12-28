@@ -39,8 +39,8 @@ class LocationContextContractTests(unittest.TestCase):
         with mock.patch.object(run_cluster_editor, 'IS_MANAGED_RUN', True), \
              mock.patch.object(run_cluster_editor, 'pysm_context', context):
             MainWindow._finalize_close(window, event)
-        context.get_structured.assert_called_once_with('sys_script_settings.claster_editor.filters', {})
-        context.set_structured.assert_called_once_with('sys_script_settings.claster_editor.filters',
+        context.get_structured.assert_called_once_with('sys_script_settings.cluster_editor.filters', {})
+        context.set_structured.assert_called_once_with('sys_script_settings.cluster_editor.filters',
             {'similarity_distance': 0.24, 'filter_gender': 'male'})
         context.set.assert_not_called()
         event.accept.assert_called_once()
