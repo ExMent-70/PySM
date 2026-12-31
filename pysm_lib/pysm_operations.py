@@ -23,8 +23,48 @@ import uuid
 from .pysm_progress_reporter import tqdm
 from . import pysm_context
 from .pysm_icons import icons
+from .pysm_report_api import ResourceNode, StandardTreeBuilder
 from .pysm_theme_api import theme_api
 
+
+def _log_operation_report(
+    source_dir: pathlib.Path,
+    source_description: str,
+    summary: str,
+    *,
+    dest_dir: pathlib.Path | None = None,
+    dest_description: str = "",
+) -> None:
+    """Выводит сводку и таблицу рабочих папок в формате raw2jpeg."""
+    # Перемещение и удаление могут убрать опустевшую исходную папку.
+    folders = [
+        ResourceNode("Исходная<br>папка", source_dir, "folder", source_description, is_critical=False)
+    ]
+    if dest_dir is not None:
+        folders.append(
+            ResourceNode("Целевая<br>папка", dest_dir, "folder", dest_description, is_critical=False)
+        )
+    _log_resource_report(summary, folders)
+
+
+def _log_resource_report(summary: str, resources: list[ResourceNode]) -> None:
+    """Выводит сводку и стандартную таблицу файлов или папок в консоль PySM."""
+    builder = StandardTreeBuilder(icon_size=28)
+    summary_html = f'<div style="color: {builder.theme.text_main};">{summary}</div>'
+    try:
+        builder.add_section("<br>Рабочие папки и файлы", resources)
+    except (OSError, RuntimeError) as error:
+        # Доступ к пути может пропасть после завершения файловой операции.
+        pysm_context.log_html(
+            f"{summary_html}{icons.WARNING()} Не удалось показать рабочие папки и файлы: {escape(str(error))}"
+        )
+        return
+    pysm_context.log_html(summary_html + builder.get_html())
+
+
+def _found_files_line(action: str, found: int, patterns: list[str]) -> str:
+    """Показывает число найденных файлов и маски поиска."""
+    return f"Найдено файлов для {action}: <b>{found} ({escape(', '.join(patterns))})</b><br>"
 
 
 # 2. БЛОК: Приватные вспомогательные функции для `perform_directory_operation`
@@ -70,10 +110,7 @@ def _process_dir_item(
         return "error", f"ERROR on {source_path.name}: {e}"
 
 
-
-
-# --- НАЧАЛО ИЗМЕНЕНИЙ: Полностью переработанная функция _cleanup_empty_dirs ---
-def _cleanup_empty_dirs(path_to_clean: pathlib.Path):
+def _cleanup_empty_dirs(path_to_clean: pathlib.Path) -> int:
     """
     Рекурсивно удаляет все пустые поддиректории, включая те,
     которые становятся пустыми после удаления их дочерних элементов.
@@ -95,9 +132,7 @@ def _cleanup_empty_dirs(path_to_clean: pathlib.Path):
             # Игнорируем ошибку, если директория не пуста
             continue
 
-    if cleaned_count > 0:
-        print(f"Cleaned up {cleaned_count} empty subdirectories in the source folder.")
-# --- КОНЕЦ ИЗМЕНЕНИЙ ---
+    return cleaned_count
 
 
 # 3. БЛОК: Приватные вспомогательные функции для `perform_batch_rename_operation`
@@ -216,13 +251,16 @@ def perform_directory_operation(
     threads: int,
     copy_base_folder: bool,
     include_patterns: list[str],
+    *,
+    show_delete_report: bool = False,
 ) -> int:
     """
     Копирует, перемещает или удаляет файлы исходной директории по маскам.
 
     В режиме delete подходящие файлы отправляются в корзину рекурсивно.
     Пустые директории удаляются после файлов, ссылки сохраняются.
-    Маски задают только имя файла.
+    Маски задают только имя файла. Для вложенных вызовов удаления по умолчанию
+    сохраняется краткий журнал, а show_delete_report включает таблицу папок.
 
     :return: 0 при успехе, 1 при наличии ошибок.
     """
@@ -230,14 +268,13 @@ def perform_directory_operation(
     text_color = text_main.get("color")
     name_style = f"color: {text_color};"
     icon_error = icons.ERROR()
-    icon_info = icons.INFO()
-    icon_sub = icons.ARROW_SUB()
     icon_ok = icons.OK()
-    icon_folder = icons.FOLDER()
     icon_warning = icons.WARNING()
 
     if mode == "delete":
-        print("<b>УДАЛЕНИЕ ФАЙЛОВ ПО МАСКЕ</b>")
+        print("<b>УДАЛЕНИЕ ФАЙЛОВ ПО МАСКЕ</b>" + ("<br>" if show_delete_report else ""))
+        found = None
+        recycled_files = recycled_dirs = errors = 0
         try:
             if not source_dir_str or not source_dir_str.strip():
                 raise ValueError("Путь удаляемой папки не задан.")
@@ -287,12 +324,14 @@ def perform_directory_operation(
                         ):
                             files.append(candidate)
 
+            found = len(files)
             for candidate in files:
                 # Повторно проверяем тип перед удалением найденного файла.
                 metadata = candidate.lstat()
                 if not stat.S_ISREG(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & 0x400:
                     raise ValueError(f"Файл изменился или является ссылкой: {candidate}")
                 _recycle_path(candidate)
+                recycled_files += 1
 
             for directory in reversed(directories):
                 metadata = directory.lstat()
@@ -302,43 +341,45 @@ def perform_directory_operation(
                     is_empty = next(entries, None) is None
                 if is_empty:
                     _recycle_path(directory)
+                    recycled_dirs += 1
                     pysm_context.log_html(
                         f'<div style="{name_style}">{icon_ok} Папка удалена: {escape(str(directory))}</div>'
                     )
         except Exception as error:
             pysm_context.log_html(
-                f'<div style="{name_style}">{icon_error} Ошибка отправки в корзину: {error}</div>'
+                f'<div style="{name_style}">{icon_error} Ошибка отправки в корзину: {escape(str(error))}</div>'
             )
-            return 1
-        pysm_context.log_html(
-            f'<div style="{name_style}">{icon_ok} Отправлено в корзину файлов: {len(files)}</div>'
+            if found is None or not show_delete_report:
+                return 1
+            errors = 1
+        if not show_delete_report:
+            pysm_context.log_html(
+                f'<div style="{name_style}">{icon_ok} Отправлено в корзину файлов: {recycled_files}</div>'
+            )
+            return 0
+        _log_operation_report(
+            source_dir,
+            "Папка для удаления файлов по маскам",
+            _found_files_line("удаления", found, include_patterns)
+            + f"Отправлено в корзину файлов: <b>{recycled_files}</b>, "
+            f"пустых папок: <b>{recycled_dirs}</b>, ошибок: <b>{errors}</b>.",
         )
-        return 0
+        return errors
 
-    if mode == "move":
-        action_desc = "<b>ПЕРЕМЕЩЕНИЕ ФАЙЛОВ И ПАПОК</b>"
-    else:
-        action_desc = "<b>КОПИРОВАНИЕ ФАЙЛОВ И ПАПОК</b>"
-    print(action_desc)
-
-    
-    #print(f"\nРежим работы: <b>{mode}</b>,<br> Количество потоков: <b>{threads}</b>,<br> Действие при конфликте: <b>{on_conflict}</b>")
+    moving = mode == "move"
+    title = "ПЕРЕМЕЩЕНИЕ" if moving else "КОПИРОВАНИЕ"
+    print(f"<b>{title} ФАЙЛОВ И ПАПОК</b><br>")
 
     source_dir = pathlib.Path(source_dir_str)
     dest_dir = pathlib.Path(dest_dir_str)
 
     if not source_dir.is_dir():
         html = (f'<div style="{name_style}"><br>{icon_error} Операция отменена. Исходная папка не найдена:</div>')
-        html = html + (f'<div style="{name_style}"><i>{source_dir}</i><br></div>')
-        pysm_context.log_html(html)       
+        html += f'<div style="{name_style}"><i>{escape(str(source_dir))}</i><br></div>'
+        pysm_context.log_html(html)
         return 1
 
     final_dest_root = dest_dir / source_dir.name if copy_base_folder else dest_dir
-    html=""
-    html = html + (f'<div style="{name_style}">{icon_sub} корневую папку: <b>{copy_base_folder}</b></div>')
-    html =  html +  (f'<div style="{name_style}">{icon_sub} только файлы: <b>{include_patterns}</b></div>')
-    pysm_context.log_html(html)       
-
 
     items_to_process = []
     for pattern in include_patterns:
@@ -347,23 +388,33 @@ def perform_directory_operation(
         list(set(item for item in items_to_process if item.is_file()))
     )
 
+    stats = {"success": 0, "error": 0, "skipped": 0}
+    cleaned_dirs = 0
+
+    def report_transfer() -> None:
+        """Показывает фактический каталог назначения, включая корневую папку."""
+        action = "перемещения" if moving else "копирования"
+        result = "Перемещено" if moving else "Скопировано"
+        summary = _found_files_line(action, len(items_to_process), include_patterns)
+        summary += (
+            f"{result}: <b>{stats['success']}</b>, пропущено: <b>{stats['skipped']}</b>, "
+            f"ошибок: <b>{stats['error']}</b>."
+        )
+        if cleaned_dirs:
+            summary += f" Удалено пустых папок: <b>{cleaned_dirs}</b>."
+        _log_operation_report(
+            source_dir,
+            f"Исходные файлы для {action}",
+            summary,
+            dest_dir=final_dest_root,
+            dest_description="Папка для перемещённых файлов" if moving else "Папка для копий файлов",
+        )
+
     if not items_to_process:
-        html = (f'<div style="{name_style}">{icon_error} В целевой папке файлы <b>{include_patterns}</b> не найдены<br></div>')
-        pysm_context.log_html(html) 
         if copy_base_folder and not final_dest_root.exists():
             final_dest_root.mkdir(parents=True, exist_ok=True)
-            html = (f'<div style="{name_style}">{icon_info} Создана целевая папка: <b>{final_dest_root}</b></div>')
-            pysm_context.log_html(html) 
+        report_transfer()
         return 0
-
-    if mode == "move":
-        action_desc = "для перемещения"
-    else:
-        action_desc = "для копирования"
-    html = (f'<div style="{name_style}">{icon_info} Найдено файлов {action_desc}: <b>{len(items_to_process)}</b></div>')
-    pysm_context.log_html(html) 
-
-    stats = {"success": 0, "error": 0, "skipped": 0}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
         future_to_item = {
@@ -392,38 +443,15 @@ def perform_directory_operation(
                 stats["error"] += 1
                 tqdm.write(f"[FATAL] An unexpected error occurred: {e}")
 
+    if moving and stats["error"] == 0 and stats["success"] > 0:
+        cleaned_dirs = _cleanup_empty_dirs(source_dir)
+    elif moving and stats["error"] > 0:
+        pysm_context.log_html(
+            f'<div style="{name_style}">{icon_warning} Перемещение выполнено с ошибками. '
+            'Очистка пустых папок пропущена.</div>'
+        )
 
-    # --- НАЧАЛО ИЗМЕНЕНИЙ: Полностью переработана логика завершения для 'move' ---
-    if mode == "move" and stats["error"] == 0 and stats["success"] > 0:
-        # Вместо удаления всей папки, мы аккуратно удаляем только пустые поддиректории,
-        # которые могли остаться после перемещения файлов.
-        # Это предотвращает потерю данных, не соответствующих фильтру.
-        #print("Перемещение файлов выполнено. Удаление пустых папкок...")
-        _cleanup_empty_dirs(source_dir)
-        
-    elif mode == "move" and stats["error"] > 0:
-        html = (f'<div style="{name_style}">{icon_warning}Перемещение выполнено с ошибками. Структура исходного каталога не изменилась</div>')
-        pysm_context.log_html(html) 
-
-    # --- КОНЕЦ ИЗМЕНЕНИЙ ---
-
-    if mode == "move":
-        action_desc = "перемещено"
-    else:
-        action_desc = "скопировано"
-    sum_str = f"<b>{stats['success']}</b> {action_desc}, <b>{stats['skipped']}</b> пропущено, <b>{stats['error']}</b> ошибок"
-    html = (f'<div style="{name_style}">{icon_ok}{sum_str}</div>')
-    pysm_context.log_html(html) 
-
-    #print("[Directory Operation Finished]")
-    pysm_context.log_link(
-        url_or_path=str(source_dir), # Передаем строку, а не объект Path
-        text=f"{icon_folder} Исходная папка",
-    )
-    pysm_context.log_link(
-        url_or_path=str(final_dest_root), # Передаем строку, а не объект Path
-        text=f"{icon_folder} Целевая папка<br>",
-    )    
+    report_transfer()
     return 1 if stats["error"] > 0 else 0
 
 
@@ -432,7 +460,7 @@ def perform_directory_operation(
 def perform_file_operation(
     operation: str,
     source_path_str: str,
-    destination_path_str: str,
+    destination_path_str: str | None,
     overwrite: bool,
     create_parents: bool,
 ) -> int:
@@ -441,48 +469,69 @@ def perform_file_operation(
 
     :return: 0 при успехе, 1 при ошибке.
     """
-    tqdm.write(f"--- File Operation Starting: {operation} ---")
+    labels = {
+        "copy": ("Копирование", "копирования", "Скопировано"),
+        "move": ("Перемещение", "перемещения", "Перемещено"),
+        "rename": ("Переименование", "переименования", "Переименовано"),
+        "delete": ("Удаление", "удаления", "Удалено"),
+    }
+    if operation not in labels:
+        pysm_context.log_html(f"{icons.ERROR()} Неизвестная операция: {escape(str(operation))}")
+        return 1
+
+    title, action, result = labels[operation]
+    print(f"<b>{title.upper()} ФАЙЛА</b><br>")
+    src = dst = None
+    found = False
+    error_message = ""
 
     try:
         src = pathlib.Path(source_path_str) if source_path_str else None
-        dst = pathlib.Path(destination_path_str) if destination_path_str else None
+        if operation != "delete" and destination_path_str:
+            dst = pathlib.Path(destination_path_str)
 
-        if operation in ["copy", "move", "rename", "delete"]:
-            if not src or not src.exists():
-                raise FileNotFoundError(f"Source path does not exist: {src}")
-            if not src.is_file():
-                raise TypeError(f"Source path is not a file: {src}")
+        if not src or not src.exists():
+            raise FileNotFoundError(f"Исходный файл не найден: {src}")
+        if not src.is_file():
+            raise TypeError(f"Исходный путь не указывает на файл: {src}")
+        found = True
 
         if operation == "delete":
-            tqdm.write(f"Deleting file: {src}")
             src.unlink()
-
-        elif operation in ["copy", "move", "rename"]:
+        else:
             if not dst:
-                raise ValueError(
-                    "Destination path must be specified for this operation."
-                )
+                raise ValueError("Не указан путь назначения.")
             if dst.exists() and not overwrite:
-                raise FileExistsError(
-                    f"Destination file exists and overwrite is false: {dst}"
-                )
+                raise FileExistsError(f"Путь назначения уже существует, перезапись запрещена: {dst}")
             if create_parents:
                 dst.parent.mkdir(parents=True, exist_ok=True)
 
-            tqdm.write(f"Processing file from '{src}' to '{dst}'")
+            # При передаче папки shutil возвращает полный путь получившегося файла.
             if operation == "copy":
-                shutil.copy2(src, dst)
+                dst = pathlib.Path(shutil.copy2(src, dst))
             else:  # move и rename для shutil - одна и та же операция
-                shutil.move(str(src), str(dst))
+                dst = pathlib.Path(shutil.move(str(src), str(dst)))
+    except Exception as error:
+        error_message = f"{type(error).__name__}: {escape(str(error))}"
 
-        tqdm.write(f"--- Operation '{operation}' completed successfully. ---")
-        return 0
+    errors = int(bool(error_message))
+    summary = (
+        f"Найдено файлов для {action}: <b>{int(found)}</b><br>"
+        f"{result}: <b>{1 - errors}</b>, ошибок: <b>{errors}</b>."
+    )
+    if error_message:
+        summary += f"<br>{icons.ERROR()} {error_message}"
 
-    except Exception as e:
-        tqdm.write(
-            f"--- ERROR during '{operation}' operation: {type(e).__name__}: {e} ---"
+    resources = [
+        ResourceNode(
+            "Исходный<br>файл", src, "file", f"Файл для {action}",
+            is_critical=not found or operation == "copy",
         )
-        return 1
+    ]
+    if dst is not None:
+        resources.append(ResourceNode("Целевой<br>файл", dst, "file", "Путь назначения"))
+    _log_resource_report(summary, resources)
+    return errors
 
 
 # 6. БЛОК: Публичная функция API для пакетного переименования файлов
@@ -516,16 +565,13 @@ def perform_batch_rename_operation(
     icon_error = icons.ERROR()
     icon_info = icons.INFO()
     icon_sub = icons.ARROW_SUB()
-    icon_ok = icons.OK()
-    icon_folder = icons.FOLDER()
-    icon_warning = icons.WARNING()
 
-    print("<b>ПАКЕТНОЕ ПЕРЕИМЕНОВАНИЕ ФАЙЛОВ</b>")
+    print("<b>ПАКЕТНОЕ ПЕРЕИМЕНОВАНИЕ ФАЙЛОВ</b><br>")
 
     source_dir = pathlib.Path(source_dir_str)
     if not source_dir.is_dir():
         html = f'<div style="{name_style}"><br>{icon_error} Операция отменена. Исходная папка не найдена:</div>'
-        html += f'<div style="{name_style}"><i>{source_dir}</i><br></div>'
+        html += f'<div style="{name_style}"><i>{escape(str(source_dir))}</i><br></div>'
         pysm_context.log_html(html)
         return 1
 
@@ -537,15 +583,14 @@ def perform_batch_rename_operation(
 
     if pathlib.PureWindowsPath(rename_template).name != rename_template:
         pysm_context.log_html(
-            f'<div style="{name_style}">{icon_error} Шаблон должен задавать только имя файла, без папок: <b>{rename_template}</b></div>'
+            f'<div style="{name_style}">{icon_error} Шаблон должен задавать только имя файла, без папок: <b>{escape(rename_template)}</b></div>'
         )
         return 1
 
     include_patterns = include_patterns or ["*"]
     html = ""
-    html += f'<div style="{name_style}">{icon_sub} шаблон имени: <b>{rename_template}</b></div>'
-    html += f'<div style="{name_style}">{icon_sub} паттерны файлов: <b>{include_patterns}</b></div>'
-    html += f'<div style="{name_style}">{icon_sub} метод сортировки: <b>{sort_method}</b></div>'
+    html += f'<div style="{name_style}">{icon_sub} шаблон имени: <b>{escape(rename_template)}</b></div>'
+    html += f'<div style="{name_style}">{icon_sub} метод сортировки: <b>{escape(sort_method)}</b></div>'
     html += f'<div style="{name_style}">{icon_sub} рекурсивно: <b>{recursive}</b></div>'
     html += f'<div style="{name_style}">{icon_sub} dry-run: <b>{dry_run}</b></div>'
     pysm_context.log_html(html)
@@ -577,24 +622,35 @@ def perform_batch_rename_operation(
         items_to_process = list(items_to_process)
     else:
         pysm_context.log_html(
-            f'<div style="{name_style}">{icon_error} Неизвестный метод сортировки: <b>{sort_method}</b></div>'
+            f'<div style="{name_style}">{icon_error} Неизвестный метод сортировки: <b>{escape(sort_method)}</b></div>'
         )
         return 1
 
-    if not items_to_process:
-        pysm_context.log_html(
-            f'<div style="{name_style}">{icon_warning} Файлы по паттернам <b>{include_patterns}</b> не найдены.</div>'
-        )
-        return 0
+    stats = {"skipped": 0, "error": 0}
 
-    pysm_context.log_html(
-        f'<div style="{name_style}">{icon_info} Найдено файлов для переименования: <b>{len(items_to_process)}</b></div>'
-    )
+    def report_rename(count: int) -> None:
+        """Различает предварительный план и фактически завершённые переименования."""
+        result = "Запланировано переименований" if dry_run else "Переименовано"
+        summary = _found_files_line("переименования", len(items_to_process), include_patterns)
+        summary += (
+            f"{result}: <b>{count}</b>, пропущено: <b>{stats['skipped']}</b>, "
+            f"ошибок: <b>{stats['error']}</b>."
+        )
+        if dry_run:
+            summary += " Файлы не изменены."
+        _log_operation_report(
+            source_dir,
+            "Папка с файлами для переименования",
+            summary,
+        )
+
+    if not items_to_process:
+        report_rename(0)
+        return 0
 
     candidate_entries = []
     assigned_targets: set[str] = set()
     plan = []
-    stats = {"planned": 0, "skipped": 0, "error": 0}
 
     for offset, source_path in enumerate(items_to_process):
         current_index = start_index + offset
@@ -644,8 +700,10 @@ def perform_batch_rename_operation(
         pysm_context.log_html(
             f'<div style="{name_style}">{icon_error} '
             f'Не удалось прочитать каталог при построении плана: '
-            f'<b>{error}</b></div>'
+            f'<b>{escape(str(error))}</b></div>'
         )
+        stats["error"] += 1
+        report_rename(0)
         return 1
 
     renamed_sources = {
@@ -696,23 +754,21 @@ def perform_batch_rename_operation(
             continue
 
         plan.append((source_path, target_path))
-        stats["planned"] += 1
 
     if stats["error"] > 0:
         pysm_context.log_html(
             f'<div style="{name_style}">{icon_error} План переименования содержит ошибки: <b>{stats["error"]}</b>. Файлы не изменены.</div>'
         )
+        report_rename(0)
         return 1
 
     if not plan:
-        pysm_context.log_html(
-            f'<div style="{name_style}">{icon_ok} Нет файлов, требующих переименования. Пропущено: <b>{stats["skipped"]}</b></div>'
-        )
+        report_rename(0)
         return 0
 
     preview_lines = []
     for source_path, target_path in plan[:10]:
-        preview_lines.append(f"{source_path.name} -> {target_path.name}")
+        preview_lines.append(f"{escape(source_path.name)} -> {escape(target_path.name)}")
     preview_html = "<br>".join(preview_lines)
     if len(plan) > 10:
         preview_html += f"<br>... и ещё {len(plan) - 10}"
@@ -721,16 +777,11 @@ def perform_batch_rename_operation(
     )
 
     if dry_run:
-        pysm_context.log_html(
-            f'<div style="{name_style}">{icon_ok} Dry-run завершён. Запланировано переименований: <b>{len(plan)}</b>, пропущено: <b>{stats["skipped"]}</b></div>'
-        )
-        pysm_context.log_link(
-            url_or_path=str(source_dir),
-            text=f"{icon_folder} Исходная папка<br>",
-        )
+        report_rename(len(plan))
         return 0
 
     temp_plan = []
+    renamed = 0
     operation_id = uuid.uuid4().hex
 
     try:
@@ -754,25 +805,23 @@ def perform_batch_rename_operation(
         progress_bar = tqdm(temp_plan, total=len(temp_plan), desc="Renaming", unit="file")
         for temp_path, _source_path, target_path in progress_bar:
             temp_path.rename(target_path)
+            renamed += 1
 
     except Exception as e:
+        stats["error"] += 1
         tqdm.write(f"[FATAL] Batch rename failed: {type(e).__name__}: {e}")
         for temp_path, source_path, _target_path in reversed(temp_plan):
             if temp_path.exists() and not source_path.exists():
                 try:
                     temp_path.rename(source_path)
                 except Exception as rollback_error:
+                    stats["error"] += 1
                     tqdm.write(f"[FAIL] Rollback failed for {temp_path}: {rollback_error}")
         pysm_context.log_html(
-            f'<div style="{name_style}">{icon_error} Переименование прервано: <b>{type(e).__name__}</b>: {e}</div>'
+            f'<div style="{name_style}">{icon_error} Переименование прервано: <b>{type(e).__name__}</b>: {escape(str(e))}</div>'
         )
+        report_rename(renamed)
         return 1
 
-    pysm_context.log_html(
-        f'<div style="{name_style}">{icon_ok} Переименовано: <b>{len(plan)}</b>, пропущено: <b>{stats["skipped"]}</b></div>'
-    )
-    pysm_context.log_link(
-        url_or_path=str(source_dir),
-        text=f"{icon_folder} Исходная папка<br>",
-    )
+    report_rename(renamed)
     return 0

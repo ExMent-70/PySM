@@ -52,9 +52,9 @@ class BatchRenameOperationTests(unittest.TestCase):
                 "log_html",
                 side_effect=self.html_messages.append,
             ),
-            patch.object(pysm_operations.pysm_context, "log_link"),
+            patch.object(pysm_operations.pysm_context, "log_link") as log_link,
         ):
-            return pysm_operations.perform_batch_rename_operation(
+            result = pysm_operations.perform_batch_rename_operation(
                 source_dir_str=str(self.source_dir),
                 include_patterns=["*.CR3"],
                 rename_template=template,
@@ -66,6 +66,8 @@ class BatchRenameOperationTests(unittest.TestCase):
                 lowercase_extension=True,
                 sanitize_filename=True,
             )
+            log_link.assert_not_called()
+            return result
 
     def _create_file(self, name: str, content: str) -> pathlib.Path:
         path = self.source_dir / name
@@ -120,25 +122,67 @@ class BatchRenameOperationTests(unittest.TestCase):
         self._create_file("first.CR3", "first")
         self._create_file("second.CR3", "second")
 
+        # StandardTreeBuilder проверяет только папку, на которую ведёт ссылка.
+        def only_source(method):
+            def checked(path, *args, **kwargs):
+                self.assertEqual(path, self.source_dir)
+                return method(path, *args, **kwargs)
+            return checked
+
         with (
-            patch.object(
-                pathlib.Path,
-                "resolve",
-                side_effect=AssertionError(
-                    "Path.resolve() must not build the rename plan"
-                ),
-            ),
-            patch.object(
-                pathlib.Path,
-                "exists",
-                side_effect=AssertionError(
-                    "Path.exists() must not probe every planned target"
-                ),
-            ),
+            patch.object(pathlib.Path, "resolve", only_source(pathlib.Path.resolve)),
+            patch.object(pathlib.Path, "exists", only_source(pathlib.Path.exists)),
         ):
             result = self._run_operation(dry_run=True)
 
         self.assertEqual(result, 0)
+        report = self.html_messages[-1]
+        self.assertIn("Запланировано переименований: <b>2</b>", report)
+        self.assertIn("Файлы не изменены", report)
+        self.assertNotIn("Переименовано:", report)
+        self.assertIn(self.source_dir.resolve().as_uri(), report)
+
+    def test_rename_report_has_counts_and_one_folder(self) -> None:
+        self._create_file("IMG.CR3", "photo")
+        self.assertEqual(self._run_operation(), 0)
+        report = self.html_messages[-1]
+        self.assertIn("Найдено файлов для переименования: <b>1 (*.CR3)</b>", report)
+        self.assertIn("Переименовано: <b>1</b>, пропущено: <b>0</b>, ошибок: <b>0</b>", report)
+        self.assertIn("Рабочие папки и файлы", report)
+        self.assertIn("Исходная<br>папка", report)
+        self.assertNotIn("Целевая<br>папка", report)
+        self.assertEqual(report.count("<table "), 1)
+
+    def test_rename_report_when_nothing_needs_renaming(self) -> None:
+        self.assertEqual(self._run_operation(), 0)
+        self.assertIn("Найдено файлов для переименования: <b>0", self.html_messages[-1])
+        self._create_file("RAW_0001.cr3", "photo")
+        self.assertEqual(self._run_operation(), 0)
+        self.assertIn("Переименовано: <b>0</b>, пропущено: <b>1</b>", self.html_messages[-1])
+
+    def test_interrupted_rename_counts_only_completed_files(self) -> None:
+        self._create_file("A.CR3", "first")
+        self._create_file("B.CR3", "second")
+        rename = pathlib.Path.rename
+
+        def fail_on_second(path, target):
+            if target.name == "RAW_0002.cr3":
+                raise PermissionError("denied")
+            return rename(path, target)
+
+        with patch.object(pathlib.Path, "rename", fail_on_second):
+            self.assertEqual(self._run_operation(sort_method="name"), 1)
+        self.assertTrue((self.source_dir / "RAW_0001.cr3").is_file())
+        self.assertTrue((self.source_dir / "B.CR3").is_file())
+        self.assertIn("Переименовано: <b>1</b>", self.html_messages[-1])
+        self.assertIn("ошибок: <b>1</b>", self.html_messages[-1])
+
+    def test_inaccessible_report_path_preserves_result(self) -> None:
+        self._create_file("A.CR3", "photo")
+        with patch.object(pathlib.Path, "resolve", side_effect=PermissionError("denied")):
+            self.assertEqual(self._run_operation(), 0)
+        self.assertIn("Переименовано: <b>1</b>", self.html_messages[-1])
+        self.assertIn("Не удалось показать рабочие папки", self.html_messages[-1])
 
     def test_directory_snapshot_detects_external_target_conflict(self) -> None:
         self._create_file("first.CR3", "first")
@@ -152,6 +196,7 @@ class BatchRenameOperationTests(unittest.TestCase):
 
         self.assertEqual(result, 1)
         self.assertIn("План переименования содержит ошибки", "\n".join(self.html_messages))
+        self.assertIn("ошибок: <b>1</b>", self.html_messages[-1])
 
     def test_rename_conflicts_use_distinct_assigned_targets(self) -> None:
         self._create_file("first.CR3", "first")
