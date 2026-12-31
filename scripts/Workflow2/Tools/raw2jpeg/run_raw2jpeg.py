@@ -324,7 +324,7 @@ def build_ui_report(input_dir: Path, output_dir: Path) -> None:
     
     tv_builder = StandardTreeBuilder(icon_size=28)
     root_node_input = ResourceNode("Исходная<br>папка", input_dir, "folder", "Исходные RAW, PSD/PSB и JPG/JPEG")
-    root_node_output = ResourceNode("Целевая<br>папка", output_dir, "folder", "Папка с конвертированными JPG-файлами")
+    root_node_output = ResourceNode("Целевая<br>папка", output_dir, "folder", "Папка с JPG-миниатюрами исходных файлов")
     tv_builder.add_section("<br>Рабочие папки и файлы",[root_node_input, root_node_output])
     pysm_context.log_html(tv_builder.get_html())
 
@@ -333,7 +333,7 @@ def build_ui_report(input_dir: Path, output_dir: Path) -> None:
 # ==============================================================================
 def main():
     """Проверяет папки, запускает параллельный экспорт и выводит сводку."""
-    logger.info("<b>ЭКСПОРТ RAW, PSD/PSB И JPG/JPEG В JPEG</b><br>")
+    logger.info("<b>СОЗДАНИЕ JPG-МИНИАТЮР ДЛЯ RAW, PSD/PSB И JPG/JPEG ФАЙЛОВ</b><br>")
 
     # 1. Получение конфигурации
     config = get_config()
