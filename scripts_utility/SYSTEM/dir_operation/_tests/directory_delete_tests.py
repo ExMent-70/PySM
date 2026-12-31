@@ -39,7 +39,7 @@ class DirectoryDeleteTests(unittest.TestCase):
 
     def delete(self, source):
         return operations.perform_directory_operation(
-            str(source), None, "delete", "skip", 1, False, ["*.jpg"]
+            str(source), None, "delete", "skip", 1, False, ["*.jpg"], show_delete_report=True
         )
 
     def test_deletes_only_matching_files_recursively(self):
@@ -65,12 +65,27 @@ class DirectoryDeleteTests(unittest.TestCase):
         self.assertEqual(self.delete(source), 0)
         self.assertFalse(source.exists())
 
+    def test_embedded_delete_keeps_compact_log(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "file.jpg").touch()
+        self.assertEqual(operations.perform_directory_operation(
+            str(source), None, "delete", "skip", 1, False, ["*"]
+        ), 0)
+        report = self.log_html.call_args.args[0]
+        self.assertIn("Отправлено в корзину файлов: 1", report)
+        self.assertNotIn("<table", report)
+
     def test_deletes_source_when_matching_files_are_the_only_files(self):
         source = self.root / "source"
         (source / "nested" / "empty").mkdir(parents=True)
         (source / "nested" / "file.jpg").write_text("test")
         self.assertEqual(self.delete(source), 0)
         self.assertFalse(source.exists())
+        report = self.log_html.call_args.args[0]
+        self.assertIn("пустых папок: <b>3</b>", report)
+        self.assertIn("Отсутствует", report)
+        self.assertNotIn("НЕ НАЙДЕНО", report)
 
     def test_logs_every_removed_directory_on_its_own_line(self):
         source = self.root / "source"
@@ -99,7 +114,10 @@ class DirectoryDeleteTests(unittest.TestCase):
         self.assertEqual(self.delete(source), 0)
 
         messages = [call.args[0] for call in self.log_html.call_args_list]
-        self.assertTrue(any("Отправлено в корзину файлов: 1" in msg for msg in messages))
+        self.assertIn("Отправлено в корзину файлов: <b>1</b>", messages[-1])
+        self.assertIn("Рабочие папки и файлы", messages[-1])
+        self.assertIn(source.resolve().as_uri(), messages[-1])
+        self.assertNotIn("Целевая<br>папка", messages[-1])
         self.assertFalse(any("Папка удалена:" in msg or "Папка сохранена:" in msg
                              for msg in messages))
 
@@ -120,6 +138,7 @@ class DirectoryDeleteTests(unittest.TestCase):
         messages = [call.args[0] for call in self.log_html.call_args_list]
         self.assertTrue(any("Папка удалена:" in msg and str(nested) in msg for msg in messages))
         self.assertTrue(any("Ошибка отправки в корзину" in msg for msg in messages))
+        self.assertIn("пустых папок: <b>1</b>, ошибок: <b>1</b>", messages[-1])
         self.assertFalse(any("Папка удалена:" in msg and str(source) + "</div>" in msg
                              for msg in messages))
 
@@ -243,6 +262,7 @@ class DirectoryDeleteTests(unittest.TestCase):
                 script.main()
             self.assertEqual(result.exception.code, 0)
             self.assertIsNone(perform.call_args.kwargs["dest_dir_str"])
+            self.assertTrue(perform.call_args.kwargs["show_delete_report"])
         config.do_mode = "copy"
         with patch.object(script, "get_config", return_value=config), patch.object(operations, "perform_directory_operation") as perform:
             with self.assertRaises(SystemExit) as result:

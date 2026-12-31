@@ -1,4 +1,4 @@
-# run_session_create.py
+"""Создание рабочих папок фотосессии и альбома из шаблонов PySM."""
 
 # --- Блок 1: Импорты ---
 # ==============================================================================
@@ -10,14 +10,17 @@ import shutil
 import sys
 import logging
 from argparse import Namespace
+from html import escape
 
-# Жесткий импорт зависимостей экосистемы PySM (без fallback-заглушек).
-# Скрипт предназначен только для работы внутри среды выполнения.
-from pysm_lib import pysm_context
-from pysm_lib.pysm_context import ConfigResolver
-from pysm_lib.pysm_progress_reporter import tqdm
-#from pysm_lib.pysm_report_api import ResourceNode, StandardTreeBuilder, DashboardBuilder
-
+try:
+    from pysm_lib import pysm_context
+    from pysm_lib.pysm_context import ConfigResolver
+    from pysm_lib.pysm_report_api import ResourceNode, StandardTreeBuilder
+    IS_MANAGED_RUN = True
+except ImportError:
+    IS_MANAGED_RUN = False
+    pysm_context = None
+    ConfigResolver = None
 
 
 # --- Блок 2: Константы ---
@@ -79,10 +82,11 @@ def get_copy_function(overwrite: bool):
 
 
 def copy_template_structure(
-    template_src_dir: pathlib.Path, 
-    target_dir: pathlib.Path, 
-    overwrite_files: bool, 
-    template_name: str
+    template_src_dir: pathlib.Path,
+    target_dir: pathlib.Path,
+    overwrite_files: bool,
+    template_name: str,
+    existed_before: dict[pathlib.Path, bool],
 ) -> None:
     """
     Копирует шаблон структуры папок в целевую директорию.
@@ -92,14 +96,23 @@ def copy_template_structure(
         logger.error(f"ОШИБКА: Папка шаблона {template_name} не найдена: {template_src_dir}")
         sys.exit(1)
 
+    def record_folder(source: str, _names: list[str]) -> list[str]:
+        """Запоминает состояние папки перед созданием, ничего не исключая из копирования."""
+        destination = target_dir / pathlib.Path(source).relative_to(template_src_dir)
+        # Оба шаблона могут создавать одну папку. Важно состояние до первого копирования.
+        if destination not in existed_before:
+            existed_before[destination] = os.path.isdir(destination)
+        return []
+
     dir_already_existed = target_dir.exists()
-    
+
     try:
         # dirs_exist_ok=True позволяет сливать содержимое папок, если они уже существуют (Python 3.8+)
         shutil.copytree(
             template_src_dir,
             target_dir,
             dirs_exist_ok=True,
+            ignore=record_folder,
             copy_function=get_copy_function(overwrite_files)
         )
         logger.debug(f"  Структура папок {template_name} успешно скопирована в: {target_dir}")
@@ -112,6 +125,53 @@ def copy_template_structure(
             logger.info(f"  Выполняется откат: удаление незавершенной папки {target_dir}", file=sys.stderr)
             shutil.rmtree(target_dir, ignore_errors=True)
         sys.exit(1)
+
+
+def build_ui_report(
+    session_dir: pathlib.Path,
+    album_dir: pathlib.Path,
+    existed_before: dict[pathlib.Path, bool],
+    errors: int,
+) -> None:
+    """Показывает только папки из скопированных шаблонов, сохраняя их вложенность."""
+    if session_dir == album_dir:
+        labels = {session_dir: "Фотосессия<br>и альбом"}
+    else:
+        labels = {
+            session_dir: "Папка<br>фотосессии",
+            album_dir: "Папка<br>альбома",
+        }
+
+    nodes = {
+        path: ResourceNode(
+            labels.get(path, escape(path.name)), path, "folder",
+            "Уже существовала" if existed else "Создана",
+        )
+        for path, existed in existed_before.items()
+    }
+    roots = []
+    for path, node in nodes.items():
+        if path.parent in nodes:
+            nodes[path.parent].children.append(node)
+        else:
+            roots.append(node)
+    for node in nodes.values():
+        node.children.sort(key=lambda child: child.path.name.casefold())
+
+    existing = sum(existed_before.values())
+    builder = StandardTreeBuilder(icon_size=28)
+    summary = (
+        f'<div style="color: {builder.theme.text_main};">'
+        f"Фотосессия: <b>{escape(session_dir.name)}</b><br>"
+        f"Создано папок: <b>{len(nodes) - existing}</b>, уже существовало: <b>{existing}</b>, "
+        f"ошибок: <b>{errors}</b>.</div>"
+    )
+    try:
+        builder.add_section("<br>Рабочие папки и файлы", roots)
+    except (OSError, RuntimeError) as error:
+        pysm_context.log_html(f"{summary}Не удалось показать структуру папок: {escape(str(error))}")
+        return
+    pysm_context.log_html(summary + builder.get_html())
 
 
 # --- Блок 4: Получение конфигурации ---
@@ -141,7 +201,9 @@ def get_config() -> Namespace:
 # ==============================================================================
 def main():
     """Основной рабочий процесс скрипта."""
-    logger.info("<b>СОЗДАНИЕ СТРУКТУРЫ РАБОЧИХ ПАПОК</b>")
+    if not IS_MANAGED_RUN:
+        sys.exit("Для создания фотосессии требуется окружение PySM.")
+    logger.info("<b>СОЗДАНИЕ СТРУКТУРЫ РАБОЧИХ ПАПОК</b><br>")
     # 5.1. Получение и валидация параметров
     # --------------------------------------------------------------------------
     logger.debug("<b>Получение и валидация параметров</b>")
@@ -177,18 +239,19 @@ def main():
 
     # 5.2. Создание структуры сессии C1
     # --------------------------------------------------------------------------
-    logger.info("✅ Создание структуры папок для исходных файлов фотосессии")
-    if config.wf_overwrite_session:
-        logger.info("⚠️ <i>Все существующие файлы перезаписаны</i>")
-    
+    existed_before: dict[pathlib.Path, bool] = {}
+    errors = 0
     template_session_path = SCRIPT_DIR / TEMPLATE_BASE_DIR_NAME / TEMPLATE_SESSION_DIR_NAME
     final_session_path = target_session_base / config.wf_session_name
 
+    if config.wf_overwrite_session:
+        logger.info("⚠️ <i>Разрешена перезапись файлов фотосессии из шаблона.</i>")
     copy_template_structure(
         template_src_dir=template_session_path,
         target_dir=final_session_path,
         overwrite_files=config.wf_overwrite_session,
-        template_name="Source Folder"
+        template_name="Source Folder",
+        existed_before=existed_before,
     )
 
     # Переименование файла базы данных сессии C1
@@ -206,35 +269,26 @@ def main():
                 original_db_file.rename(target_db_file)
                 logger.debug(f"Файл <i>_TEMPLATE_SESSION_.cosessiondb</i> переименован в: <i>{target_db_file.name}</i>")
     except Exception as e:
+        errors += 1
         logger.error(f"ОШИБКА при переименовании файла БД сессии: {e}")
         # Не прерываем весь скрипт, так как папки уже скопированы, но логируем ошибку
 
 
     # 5.3. Создание структуры Альбома (PSD)
     # --------------------------------------------------------------------------
-    logger.info("✅ Создание структуры папок для рабочих файлов альбома (PSD, INDD и т.д.)")
-    if config.wf_overwrite_album:
-        logger.info("⚠️ <i>Все существующие файлы перезаписаны</i>")
-
     template_album_path = SCRIPT_DIR / TEMPLATE_BASE_DIR_NAME / TEMPLATE_ALBUM_DIR_NAME
     final_album_path = target_psd_base / config.wf_session_name
 
+    if config.wf_overwrite_album:
+        logger.info("⚠️ <i>Разрешена перезапись файлов альбома из шаблона.</i>")
     copy_template_structure(
         template_src_dir=template_album_path,
         target_dir=final_album_path,
         overwrite_files=config.wf_overwrite_album,
-        template_name="Album Folder"
+        template_name="Album Folder",
+        existed_before=existed_before,
     )
-    #logger.info("\n")
-    # 1. Вывод структуры папок
-    #tv_builder = StandardTreeBuilder(icon_size=28)
-    #root_node_session = ResourceNode("Папка<br>фотосессии", final_session_path, "folder", "Папка с исходными файлами фотосессии (RAW-файлы)")
-    #root_node_album = ResourceNode("Папка<br>альбома", final_album_path, "folder", "Папка с рабочими материалами альбома (файлы PSD, INDD и т.д.)")
-    #tv_builder.add_section("<br>Рабочие папки и файлы", [root_node_session, root_node_album])
-    #pysm_context.log_html(tv_builder.get_html())
-
-
-
+    build_ui_report(final_session_path, final_album_path, existed_before, errors)
     sys.exit(0)
 
 

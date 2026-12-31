@@ -2,7 +2,7 @@
   "description": "Создает структуру папок для рабочего процесса на основе шаблона",
   "category": "Tools Scripts Pack",
   "author": "Андрей Пугачев | t.me/pugachev_fotodeti03",
-  "version": "v2.2026.03.18",
+  "version": "2.2026.12.31",
   "command_line_args_meta": {
     "wf_session_name": {
       "type": "string",

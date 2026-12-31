@@ -74,6 +74,7 @@ def main():
         threads=config.all_threads,
         copy_base_folder=config.do_copy_base_folder,
         include_patterns=config.do_include,
+        show_delete_report=True,
     )
     sys.exit(exit_code)
 
