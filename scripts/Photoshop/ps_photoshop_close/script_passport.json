@@ -2,11 +2,11 @@
   "description": "Закрывает Adobe Photoshop. Сначала пытается выполнить штатное закрытие через API, при необходимости может принудительно завершить процесс Photoshop.",
   "category": "Photoshop",
   "author": "Андрей Пугачев | t.me/pugachev_fotodeti03",
-  "version": "1.00.00",
+  "version": "2.2026.12.31",
   "command_line_args_meta": {
     "force_kill": {
       "type": "bool",
-      "description": "Принудительно завершить процесс Photoshop, если штатное закрытие через API не удалось.",
+      "description": "После неудачного выхода завершить оставшийся процесс Photoshop только при отсутствии видимых окон в Windows. При отмене или открытом диалоге сеанс сохраняется.",
       "required": false,
       "default": false
     }

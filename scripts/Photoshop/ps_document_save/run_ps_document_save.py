@@ -1,3 +1,5 @@
+"""Сохраняет документ Photoshop и запрашивает путь для нового документа."""
+
 # 1. БЛОК: Импорты
 # ==============================================================================
 import argparse
@@ -34,9 +36,15 @@ except ImportError:
 # Импорт GUI-библиотеки
 try:
     from PySide6.QtWidgets import QApplication, QFileDialog
-    PYSIDE_AVAILABLE = True
 except ImportError:
     PYSIDE_AVAILABLE = False
+else:
+    PYSIDE_AVAILABLE = True
+    try:
+        from scripts.Photoshop._common.file_dialogs import exec_file_dialog
+    except ModuleNotFoundError:
+        # Отдельная копия скрипта может запускаться без общих модулей PySM.
+        exec_file_dialog = QFileDialog.exec
 
 
 # 2. БЛОК: Получение конфигурации (ОБНОВЛЕННЫЙ ПАТТЕРН)
@@ -100,7 +108,7 @@ def _save_document_as(doc, file_path, as_copy):
 # 4. БЛОК: Главная функция-оркестратор
 # ==============================================================================
 def main():
-    """Интеллектуально сохраняет активный документ."""
+    """Сохраняет активный документ и при необходимости запрашивает путь."""
     # Получаем готовую конфигурацию одним вызовом
     config = get_config()
     
@@ -144,16 +152,16 @@ def main():
 
             q_app = QApplication.instance() or QApplication(sys.argv)
 
-            chosen_path, _ = QFileDialog.getSaveFileName(
+            dialog = QFileDialog(
                 None, "Сохранить как...", str(Path.home() / doc.name),
                 "Photoshop Document (*.psd);;PNG Image (*.png);;JPEG Image (*.jpg);;TIFF Image (*.tif)"
             )
-            
-            if not chosen_path:
+            dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+            if exec_file_dialog(dialog) != QFileDialog.DialogCode.Accepted:
                 tqdm.write("\n<b>Сохранение отменено пользователем.</b>\n")
                 sys.exit(0)
             
-            _save_document_as(doc, chosen_path, as_copy=False)
+            _save_document_as(doc, dialog.selectedFiles()[0], as_copy=False)
 
         except Exception as e:
             tqdm.write(f"Непредвиденная ошибка при сохранении: {e}")

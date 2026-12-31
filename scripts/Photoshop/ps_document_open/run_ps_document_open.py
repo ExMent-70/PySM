@@ -1,3 +1,5 @@
+"""Открывает документ Photoshop по заданному пути или через диалог выбора файла."""
+
 # 1. БЛОК: Импорты
 # ==============================================================================
 import argparse
@@ -34,9 +36,15 @@ except ImportError:
 # Импорт GUI-библиотеки (опционально, нужна только для диалога)
 try:
     from PySide6.QtWidgets import QApplication, QFileDialog
-    PYSIDE_AVAILABLE = True
 except ImportError:
     PYSIDE_AVAILABLE = False
+else:
+    PYSIDE_AVAILABLE = True
+    try:
+        from scripts.Photoshop._common.file_dialogs import exec_file_dialog
+    except ModuleNotFoundError:
+        # Отдельная копия скрипта может запускаться без общих модулей PySM.
+        exec_file_dialog = QFileDialog.exec
 
 
 # 2. БЛОК: Получение конфигурации (ОБНОВЛЕННЫЙ ПАТТЕРН)
@@ -106,19 +114,19 @@ def open_document_via_dialog() -> bool:
     # Гарантируем наличие экземпляра QApplication для работы диалога
     q_app = QApplication.instance() or QApplication(sys.argv)
     
-    chosen_path, _ = QFileDialog.getOpenFileName(
+    dialog = QFileDialog(
         None,
         "Выберите файл для открытия в Photoshop",
         "",
         "Изображения (*.psd *.psb *.png *.jpg *.jpeg *.tif *.tiff);;Все файлы (*.*)"
     )
-    
-    if not chosen_path:
+    dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
+    if exec_file_dialog(dialog) != QFileDialog.DialogCode.Accepted:
         tqdm.write("<b>Операция отменена пользователем.</b>\n")
         # Отмена пользователем не является ошибкой, поэтому завершаемся с успехом
         sys.exit(0)
     
-    return open_document(chosen_path)
+    return open_document(dialog.selectedFiles()[0])
 
 
 # 4. БЛОК: Главная функция-оркестратор

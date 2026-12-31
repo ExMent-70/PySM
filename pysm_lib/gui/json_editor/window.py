@@ -108,8 +108,10 @@ class JsonEditorResult:
 class SchemaFieldsModel(JsonModel):
     """Show variable hierarchy while keeping schema fields keyed by full paths."""
 
-    def __init__(self, variable_root: Node, fields: dict[str, Any]):
-        super().__init__({}, schema_mode=True)
+    def __init__(
+        self, variable_root: Node, fields: dict[str, Any], *, warning_parent: QWidget
+    ):
+        super().__init__({}, schema_mode=True, warning_parent=warning_parent)
         self.field_nodes = {}
 
         def add_variable_node(variable_node: Node, parent: Node):
@@ -264,7 +266,9 @@ class JsonEditor(QMainWindow):
         self.setWindowTitle(self.base_title)
         self.resize(700, 850)
 
-        self.model = JsonModel(copy.deepcopy(data), schema, schema_mode=schema_mode)
+        self.model = JsonModel(
+            copy.deepcopy(data), schema, schema_mode=schema_mode, warning_parent=self
+        )
         self.load_baseline(data, schema)
         self.model.dataChanged.connect(self.variable_changed)
         self.model.rowsInserted.connect(self.variable_changed)
@@ -650,7 +654,9 @@ class JsonEditor(QMainWindow):
         """Сохранить раскрытые ветви при обновлении и свернуть дерево при открытии окна."""
         state = self.schema_view_state()
         fields = self.schema_data.get("fields", {})
-        self.schema_model = SchemaFieldsModel(self.model.root, fields if isinstance(fields, dict) else {})
+        self.schema_model = SchemaFieldsModel(
+            self.model.root, fields if isinstance(fields, dict) else {}, warning_parent=self
+        )
         self.schema_model.dataChanged.connect(self.schema_changed)
         self.schema_model.rowsInserted.connect(self.schema_changed)
         self.schema_model.rowsRemoved.connect(self.schema_changed)

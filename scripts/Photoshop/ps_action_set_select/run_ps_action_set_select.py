@@ -1,3 +1,5 @@
+"""Выбирает экшен Photoshop и по запросу запускает его."""
+
 # 1. БЛОК: Импорты
 # ==============================================================================
 import argparse
@@ -71,6 +73,8 @@ def get_all_actions_js(app: api.Application) -> Dict[str, List[str]]:
 
 
 class ActionSelectorDialog(QDialog):
+    """Показывает наборы Photoshop и экшены выбранного набора."""
+
     def __init__(self, actions_data: Dict[str, List[str]], initial_set: str = None, initial_action: str = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Выбор экшена для выполнения")
@@ -172,6 +176,7 @@ def process_config(raw_config: Namespace) -> Namespace:
 # 4. БЛОК: Главная функция-оркестратор
 # ==============================================================================
 def main():
+    """Получает экшен из параметров или диалога и выполняет выбранные операции."""
     raw_config = get_raw_config()
     config = process_config(raw_config)
 
@@ -217,6 +222,11 @@ def main():
             tqdm.write("Не удалось получить список экшенов или он пуст."); sys.exit(1)
             
         q_app = QApplication.instance() or QApplication(sys.argv)
+        if IS_MANAGED_RUN:
+            from pysm_lib.pysm_dialog_owner import install_dialog_owner
+
+            install_dialog_owner(q_app)
+
         dialog = ActionSelectorDialog(actions_data, config.ps_action_set, config.ps_action_name)
         
         if dialog.exec() == QDialog.Accepted:

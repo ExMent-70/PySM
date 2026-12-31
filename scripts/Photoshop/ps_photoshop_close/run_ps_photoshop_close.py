@@ -1,8 +1,10 @@
+"""Запрашивает штатный выход из Photoshop и защищает открытый сеанс при отмене."""
+
 # ==============================================================================
 # 1. БЛОК: Импорты
 # ==============================================================================
 import argparse
-import signal
+import os
 import sys
 import time
 from argparse import Namespace
@@ -73,8 +75,8 @@ def get_config() -> Namespace:
         "--force_kill",
         action="store_true",
         help=(
-            "Принудительно завершить процесс Photoshop, "
-            "если штатное закрытие не удалось."
+            "Завершить оставшийся процесс Photoshop в Windows, только если "
+            "у него нет видимых окон. Отмена закрытия сохраняет сеанс."
         )
     )
 
@@ -116,7 +118,7 @@ def find_photoshop_processes() -> list[psutil.Process]:
         try:
             proc_name = proc.info["name"]
 
-            if proc_name and process_name in proc_name.lower():
+            if proc_name and process_name == proc_name.lower():
                 result.append(proc)
 
         except (
@@ -144,16 +146,16 @@ def wait_photoshop_closed(
     Ожидает полного завершения Photoshop.
     """
 
-    start_time = time.time()
+    start_time = time.monotonic()
 
-    while time.time() - start_time < timeout:
+    while time.monotonic() - start_time < timeout:
 
         if not is_photoshop_running():
             return True
 
         time.sleep(1)
 
-    return False
+    return not is_photoshop_running()
 
 
 # ==============================================================================
@@ -161,7 +163,7 @@ def wait_photoshop_closed(
 # ==============================================================================
 def close_photoshop_via_api() -> bool:
     """
-    Пытается корректно закрыть Photoshop через API.
+    Отправляет команду выхода. Photoshop может показать диалог уже после возврата API.
 
     Используется ExtendScript-команда закрытия Photoshop,
     так как app.quit() в photoshop-python-api
@@ -214,50 +216,61 @@ def close_photoshop_via_api() -> bool:
 # ==============================================================================
 # 6. БЛОК: Принудительное завершение процесса
 # ==============================================================================
-def force_kill_photoshop() -> bool:
-    """
-    Принудительно завершает процессы Photoshop.
-    """
+def has_visible_window(pid: int) -> bool:
+    """Проверяет окна процесса, включая свёрнутые окна и диалоги без заголовка."""
+    if sys.platform != "win32":
+        raise RuntimeError("Проверка окон доступна только в Windows.")
 
-    processes = find_photoshop_processes()
+    import win32gui
+    import win32process
+    import win32ts
 
-    if not processes:
+    if win32ts.ProcessIdToSessionId(pid) != win32ts.ProcessIdToSessionId(os.getpid()):
+        raise RuntimeError("Photoshop запущен в другом сеансе Windows.")
 
-        print("Процессы Photoshop не найдены.")
+    visible = False
 
-        return True
+    def check_window(hwnd, _):
+        nonlocal visible
+        if not visible and win32gui.IsWindowVisible(hwnd):
+            visible = win32process.GetWindowThreadProcessId(hwnd)[1] == pid
 
-    print(
-        f"Найдено процессов Photoshop: "
-        f"{len(processes)}"
-    )
+    win32gui.EnumWindows(check_window, None)
+    return visible
 
-    success = True
 
+def force_kill_photoshop(processes: list[psutil.Process]) -> bool:
+    """Завершает только исходные процессы, оставшиеся без видимых окон."""
+    # После отмены диалог исчезает, но главное окно остаётся. Таймаут сам
+    # по себе не подтверждает зависание, даже если команда quit была принята.
     for proc in processes:
+        try:
+            if not proc.is_running():
+                continue
+            if has_visible_window(proc.pid):
+                tqdm.write(
+                    "У Photoshop осталось открытое окно. Возможно, выход отменён "
+                    "или ожидается ответ пользователя. Принудительное завершение пропущено."
+                )
+                return False
+        except psutil.NoSuchProcess:
+            continue
+        except Exception as exc:
+            tqdm.write(
+                f"Не удалось проверить окна Photoshop (PID={proc.pid}): {exc}. "
+                "Принудительное завершение пропущено."
+            )
+            return False
 
         try:
-            print(
-                f"Завершение PID={proc.pid} "
-                f"NAME={proc.name()}"
-            )
-
-            if sys.platform == "win32":
-                proc.kill()
-
-            else:
-                proc.send_signal(signal.SIGKILL)
-
-        except Exception as e:
-
-            tqdm.write(
-                f"Ошибка завершения процесса "
-                f"PID={proc.pid}: {e}"
-            )
-
-            success = False
-
-    return success
+            print(f"Завершение оставшегося процесса Photoshop (PID={proc.pid}).")
+            proc.kill()
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error as exc:
+            tqdm.write(f"Ошибка завершения процесса PID={proc.pid}: {exc}")
+            return False
+    return True
 
 
 # ==============================================================================
@@ -272,7 +285,9 @@ def main():
 
     print("<b>Закрытие Adobe Photoshop</b>")
 
-    if not is_photoshop_running():
+    # Новый экземпляр, запущенный во время ожидания, не должен попасть под kill.
+    processes = find_photoshop_processes()
+    if not processes:
 
         print("Photoshop не запущен.")
 
@@ -280,9 +295,9 @@ def main():
 
     print("Обнаружен запущенный Photoshop.")
 
-    closed_via_api = close_photoshop_via_api()
+    quit_requested = close_photoshop_via_api()
 
-    if closed_via_api:
+    if quit_requested:
 
         print(
             f"Ожидание завершения Photoshop "
@@ -309,12 +324,7 @@ def main():
 
     if config.force_kill:
 
-        print(
-            "Запущено принудительное "
-            "завершение процессов..."
-        )
-
-        if not force_kill_photoshop():
+        if not force_kill_photoshop(processes):
             sys.exit(1)
 
         if wait_photoshop_closed():
@@ -334,11 +344,6 @@ def main():
 
     tqdm.write(
         "ОШИБКА: Photoshop не был закрыт."
-    )
-
-    tqdm.write(
-        "Попробуйте использовать параметр "
-        "--force_kill"
     )
 
     sys.exit(1)

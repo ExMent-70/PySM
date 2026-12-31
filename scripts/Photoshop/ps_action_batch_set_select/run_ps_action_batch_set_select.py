@@ -1,3 +1,5 @@
+"""Запускает выбранный экшен Photoshop для группы документов."""
+
 # 1. БЛОК: Импорты
 # ==============================================================================
 import argparse
@@ -284,7 +286,7 @@ def get_files_to_process(config: Namespace, app: api.Application) -> List[str]:
 # 5. БЛОК: Главная функция-оркестратор (ИЗМЕНЕН)
 # ==============================================================================
 def main():
-    """Главная функция, управляющая всем процессом."""
+    """Определяет экшен и применяет его к документам в выбранном режиме."""
     config = get_config()
     print("<b>Пакетная обработка с выбором экшена</b>")
 
@@ -304,6 +306,11 @@ def main():
         if not actions_data:
             tqdm.write("Не удалось получить список экшенов или он пуст."); sys.exit(1)
         q_app = QApplication.instance() or QApplication(sys.argv)
+        if IS_MANAGED_RUN:
+            from pysm_lib.pysm_dialog_owner import install_dialog_owner
+
+            install_dialog_owner(q_app)
+
         dialog = ActionSelectorDialog(actions_data, action_set, action_name)
         if dialog.exec() == QDialog.Accepted:
             action_set, action_name = dialog.get_selection()

@@ -1,3 +1,5 @@
+"""Загружает набор экшенов Photoshop из файла ATN."""
+
 # 1. БЛОК: Импорты
 # ==============================================================================
 import argparse
@@ -29,9 +31,15 @@ except ImportError:
 # Импорт GUI-библиотеки
 try:
     from PySide6.QtWidgets import QApplication, QFileDialog
-    PYSIDE_AVAILABLE = True
 except ImportError:
     PYSIDE_AVAILABLE = False
+else:
+    PYSIDE_AVAILABLE = True
+    try:
+        from scripts.Photoshop._common.file_dialogs import exec_file_dialog
+    except ModuleNotFoundError:
+        # Отдельная копия скрипта может запускаться без общих модулей PySM.
+        exec_file_dialog = QFileDialog.exec
 
 
 # 2. БЛОК: Получение конфигурации (ОБНОВЛЕННЫЙ ПАТТЕРН)
@@ -55,7 +63,7 @@ def get_config() -> Namespace:
 # 3. БЛОК: Главная функция-оркестратор
 # ==============================================================================
 def main():
-    # Получаем готовую конфигурацию одним вызовом
+    """Получает путь из параметров или диалога и загружает проверенный ATN."""
     config = get_config()
     atn_path_str = config.ps_atn_file_path
 
@@ -68,15 +76,15 @@ def main():
             sys.exit(1)
         
         q_app = QApplication.instance() or QApplication(sys.argv)
-        chosen_path, _ = QFileDialog.getOpenFileName(
+        dialog = QFileDialog(
             None, "Загрузить набор экшенов", "", "Наборы экшенов (*.atn);;Все файлы (*.*)"
         )
-        
-        if not chosen_path:
+        dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
+        if exec_file_dialog(dialog) != QFileDialog.DialogCode.Accepted:
             tqdm.write("\n<b>Операция отменена пользователем.</b>\n")
             sys.exit(0)
         
-        atn_path_str = chosen_path
+        atn_path_str = dialog.selectedFiles()[0]
     
     atn_path = Path(atn_path_str)
     if not atn_path.is_file() or atn_path.suffix.lower() != '.atn':

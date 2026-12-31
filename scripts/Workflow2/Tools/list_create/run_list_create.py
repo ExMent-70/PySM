@@ -1300,6 +1300,10 @@ class ClassListEditor(QMainWindow):
 def main() -> None:
     config = get_raw_config()
     app = QApplication(sys.argv)
+    if IS_MANAGED_RUN:
+        from pysm_lib.pysm_dialog_owner import install_dialog_owner
+
+        install_dialog_owner(app)
     if IS_MANAGED_RUN and theme_api: theme_api.apply_theme_to_app(app)
     window = ClassListEditor(config)
     window.show()

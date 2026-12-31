@@ -46,6 +46,7 @@ try:
 
     from pysm_lib import pysm_context, theme_api
     from pysm_lib.pysm_context import ConfigResolver
+    from pysm_lib.pysm_dialog_owner import install_dialog_owner
     from pysm_lib.pysm_report_api import ResourceNode, StandardTreeBuilder
     from pysm_lib.window_state_manager import WindowStateManager
     from pysm_lib.pysm_image_cache import AsyncImageResult, ImageRequest
@@ -1981,6 +1982,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=getattr(logging, log_level.upper(), logging.INFO), format="%(message)s", stream=sys.stdout)
 
     app = QApplication.instance() or QApplication(sys.argv)
+    install_dialog_owner(app)
     if IS_MANAGED_RUN: theme_api.apply_theme_to_app(app)
 
     try:   

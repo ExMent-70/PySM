@@ -90,6 +90,27 @@ class JsonEditorApiTests(unittest.TestCase):
                 widget.close()
         self.app.processEvents()
 
+    def test_validation_warnings_belong_to_the_editor_on_both_tabs(self) -> None:
+        editor = create_json_editor("project", context=make_context())
+        model = editor.model
+        settings = model.root.children[0]
+        quality = settings.children[0]
+        before = copy.deepcopy(editor.current_data())
+        editor.refresh_schema_view()
+        schema = editor.schema_model
+        field = schema.field_nodes["name"]
+
+        with patch.object(QMessageBox, "warning") as warning:
+            self.assertFalse(model.rename_key(settings, "name"))
+            self.assertFalse(model.insert_child(model.root, "name", "duplicate"))
+            self.assertFalse(model.setData(model.index_for_node(quality, 1), "invalid"))
+            self.assertFalse(schema.insert_child(field, "label", "duplicate"))
+
+        self.assertEqual(warning.call_count, 4)
+        for call in warning.call_args_list:
+            self.assertIs(call.args[0], editor)
+        self.assertEqual(editor.current_data(), before)
+
     def test_open_collapses_all_levels_on_both_tabs(self) -> None:
         context = make_context()
         context.set("project", {"cluster_face": {"face_mode": [{"min_cluster_size": 10}]}})

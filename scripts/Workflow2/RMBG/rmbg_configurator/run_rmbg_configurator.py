@@ -72,6 +72,7 @@ def main() -> int:
 
     try:
         from PySide6.QtWidgets import QApplication, QDialog
+        from pysm_lib.pysm_dialog_owner import install_dialog_owner
 
         from _lib.dialog import RmbgConfiguratorDialog
         from _lib.window_state import RmbgWindowStateStore
@@ -88,6 +89,7 @@ def main() -> int:
         )
 
         app = QApplication.instance() or QApplication(sys.argv)
+        install_dialog_owner(app)
         if theme_api is not None:
             theme_api.apply_theme_to_app(app)
         window_state_store = RmbgWindowStateStore(pysm_context)

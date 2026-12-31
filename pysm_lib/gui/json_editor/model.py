@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from typing import Any, Optional
 
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, Qt
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMessageBox, QWidget
 
 from ...pysm_icons import icons
 from .numbers import range_error, reset_hint
@@ -165,11 +166,19 @@ class JsonModel(QAbstractItemModel):
         data: Any,
         schema: Optional[dict[str, Any]] = None,
         schema_mode: bool = False,
+        *,
+        warning_parent: Optional[QWidget] = None,
     ):
         super().__init__()
+        self._warning_parent = weakref.ref(warning_parent) if warning_parent is not None else None
         self.root = Node("root", data)
         self.schema = SchemaIndex(schema)
         self.schema_mode = schema_mode
+
+    def _warn(self, message: str, title: str = "Ошибка") -> None:
+        """Show validation feedback on the editor without retaining its window."""
+        parent = self._warning_parent() if self._warning_parent is not None else None
+        QMessageBox.warning(parent, title, message)
 
     def columnCount(self, parent=QModelIndex()):
         return 4
@@ -263,7 +272,7 @@ class JsonModel(QAbstractItemModel):
                 raise ValueError(problem)
             node.value = converted
         except (TypeError, ValueError) as exc:
-            QMessageBox.warning(None, "Ошибка", f"Некорректное значение: {exc}")
+            self._warn(f"Некорректное значение: {exc}")
             return False
 
         self.dataChanged.emit(index, index)
@@ -302,21 +311,23 @@ class JsonModel(QAbstractItemModel):
         if not parent or not isinstance(parent.value, dict):
             return False
         if not self.schema_mode and not supported(new_key):
-            QMessageBox.warning(None, "Ошибка", "В имени ключа недопустимы точка, фигурные скобки и пустая строка.")
+            self._warn("В имени ключа недопустимы точка, фигурные скобки и пустая строка.")
             return False
         if not new_key:
-            QMessageBox.warning(None, "Ошибка", "Имя ключа не может быть пустым.")
+            self._warn("Имя ключа не может быть пустым.")
             return False
         if new_key != node.key and new_key in parent.value:
-            QMessageBox.warning(None, "Ошибка", f"Ключ '{new_key}' уже существует.")
+            self._warn(f"Ключ '{new_key}' уже существует.")
             return False
 
         old_key = node.key
         if not self.schema_mode and self.schema.fields and old_key != new_key:
             prefix = dotted(parent.parts + (new_key,))
             if any(path == prefix or path.startswith(prefix + ".") for path in self.schema.fields):
-                QMessageBox.warning(None, "Переименование",
-                                    f"Для '{prefix}' уже есть свойства схемы. Переименование может их заменить.")
+                self._warn(
+                    f"Для '{prefix}' уже есть свойства схемы. Переименование может их заменить.",
+                    title="Переименование",
+                )
                 return False
         node.key = new_key
         items = []
@@ -343,13 +354,13 @@ class JsonModel(QAbstractItemModel):
         if isinstance(parent_node.value, dict):
             key = str(key)
             if not self.schema_mode and not supported(key):
-                QMessageBox.warning(None, "Ошибка", "В имени ключа недопустимы точка, фигурные скобки и пустая строка.")
+                self._warn("В имени ключа недопустимы точка, фигурные скобки и пустая строка.")
                 return False
             if not key:
-                QMessageBox.warning(None, "Ошибка", "Имя ключа не может быть пустым.")
+                self._warn("Имя ключа не может быть пустым.")
                 return False
             if key in parent_node.value:
-                QMessageBox.warning(None, "Ошибка", f"Ключ '{key}' уже существует.")
+                self._warn(f"Ключ '{key}' уже существует.")
                 return False
         else:
             key = len(parent_node.children)

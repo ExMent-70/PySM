@@ -119,6 +119,10 @@ def run_window(window_type, config):
     """Run one stage after its CLI has been resolved, including startup errors."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     app = QApplication.instance() or QApplication(sys.argv)
+    if IS_MANAGED_RUN:
+        from pysm_lib.pysm_dialog_owner import install_dialog_owner
+
+        install_dialog_owner(app)
     try:
         if theme_api:
             theme_api.apply_theme_to_app(app)

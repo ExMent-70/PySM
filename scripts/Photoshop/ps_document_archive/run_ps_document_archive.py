@@ -1,3 +1,5 @@
+"""Обрабатывает исходные PSD и сохраняет их копии в формате JPG."""
+
 # 1. БЛОК: Импорты
 # ==============================================================================
 import argparse
@@ -36,13 +38,29 @@ except ImportError:
 # Импорт GUI-библиотеки
 try:
     from PySide6.QtWidgets import QApplication, QFileDialog
-    PYSIDE_AVAILABLE = True
 except ImportError:
     PYSIDE_AVAILABLE = False
+else:
+    PYSIDE_AVAILABLE = True
+    try:
+        from scripts.Photoshop._common.file_dialogs import exec_file_dialog
+    except ModuleNotFoundError:
+        # Отдельная копия скрипта может запускаться без общих модулей PySM.
+        exec_file_dialog = QFileDialog.exec
 
 
 # 2. БЛОК: Получение конфигурации (ОБНОВЛЕННЫЙ ПАТТЕРН)
 # ==============================================================================
+def _select_directory(title: str) -> str:
+    """Показывает диалог выбора папки и возвращает пустую строку при отмене."""
+    dialog = QFileDialog(None, title)
+    dialog.setFileMode(QFileDialog.FileMode.Directory)
+    dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
+    if exec_file_dialog(dialog) != QFileDialog.DialogCode.Accepted:
+        return ""
+    return dialog.selectedFiles()[0]
+
+
 def get_config() -> Namespace:
     """
     Определяет аргументы, получает значения и при необходимости запрашивает
@@ -89,14 +107,14 @@ def get_config() -> Namespace:
         
         if not config.ps_source_folder:
             tqdm.write("\nИсходная папка не указана. Открытие диалога...")
-            source_path = QFileDialog.getExistingDirectory(None, "Выберите исходную папку с PSD", "")
+            source_path = _select_directory("Выберите исходную папку с PSD")
             if not source_path:
                 tqdm.write("Операция отменена пользователем."); sys.exit(0)
             config.ps_source_folder = source_path
 
         if not config.ps_output_folder:
             tqdm.write("\nПапка назначения не указана. Открытие диалога...")
-            output_path = QFileDialog.getExistingDirectory(None, "Выберите папку для сохранения JPG", "")
+            output_path = _select_directory("Выберите папку для сохранения JPG")
             if not output_path:
                 tqdm.write("Операция отменена пользователем."); sys.exit(0)
             config.ps_output_folder = output_path
@@ -107,7 +125,7 @@ def get_config() -> Namespace:
 # 3. БЛОК: Главная функция-оркестратор
 # ==============================================================================
 def main():
-    # Вся логика конфигурации, включая интерактивный запрос, инкапсулирована в get_config()
+    """Запрашивает недостающие пути и обрабатывает найденные PSD."""
     config = get_config()
 
     print("<b>Скрипт архивации документов</b>")

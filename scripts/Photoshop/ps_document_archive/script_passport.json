@@ -2,7 +2,7 @@
   "description": "Архивирует PSD файлы: для каждого файла запускает экшен, сохраняет результат как JPG в отдельную папку и пересохраняет исходный PSD.",
   "category": "Photoshop.Пакетная обработка",
   "author": "Андрей Пугачев | t.me/pugachev_fotodeti03",
-  "version": "1.05.03",
+  "version": "2.2026.12.31",
   "command_line_args_meta": {
     "ps_source_folder": {
       "type": "dir_path",
