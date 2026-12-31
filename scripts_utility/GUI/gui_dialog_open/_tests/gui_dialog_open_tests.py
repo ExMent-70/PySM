@@ -302,8 +302,8 @@ class DialogSelectionTests(unittest.TestCase):
 
             with (
                 mock.patch.object(
-                    dialog_open.QFileDialog,
-                    "getExistingDirectory",
+                    dialog_open,
+                    "_select_path",
                     side_effect=[str(nested_child), str(direct_child)],
                 ) as directory_dialog,
                 mock.patch.object(
@@ -335,8 +335,8 @@ class DialogSelectionTests(unittest.TestCase):
 
             with (
                 mock.patch.object(
-                    dialog_open.QFileDialog,
-                    "getExistingDirectory",
+                    dialog_open,
+                    "_select_path",
                     return_value=str(initial_dir),
                 ),
                 mock.patch.object(
@@ -368,8 +368,8 @@ class DialogSelectionTests(unittest.TestCase):
 
             with (
                 mock.patch.object(
-                    dialog_open.QFileDialog,
-                    "getExistingDirectory",
+                    dialog_open,
+                    "_select_path",
                     side_effect=[str(initial_dir), str(nested_dir)],
                 ) as directory_dialog,
                 mock.patch.object(
@@ -403,25 +403,27 @@ class DialogSelectionTests(unittest.TestCase):
                 ),
             )
 
+            owner = mock.Mock()
             with (
-                mock.patch.object(
-                    dialog_open.QFileDialog,
-                    "getOpenFileName",
-                    side_effect=[
-                        (str(outside_file), ""),
-                        (str(inside_file), ""),
-                    ],
-                ) as file_dialog,
-                mock.patch.object(
-                    dialog_open,
-                    "_show_outside_initial_dir_warning",
-                ) as warning,
+                mock.patch.object(dialog_open, "QFileDialog") as file_dialog,
+                mock.patch.object(dialog_open, "QMessageBox") as warning,
             ):
-                result = dialog_open._open_selection_dialog(config, str(initial_dir))
+                dialog = file_dialog.return_value
+                dialog.exec.return_value = dialog_open.QDialog.DialogCode.Accepted
+                dialog.selectedFiles.side_effect = [[str(outside_file)], [str(inside_file)]]
+                result = dialog_open._open_selection_dialog(config, str(initial_dir), owner)
 
         self.assertEqual(result, dialog_open._normalized_absolute_path(str(inside_file)))
         self.assertEqual(file_dialog.call_count, 2)
         warning.assert_called_once()
+        self.assertEqual(
+            dialog.windowHandle.return_value.setTransientParent.call_args_list,
+            [mock.call(owner), mock.call(owner)],
+        )
+        warning_handle = warning.return_value.windowHandle.return_value
+        warning_handle.setTransientParent.assert_called_once_with(owner)
+        dialog.setFileMode.assert_called_with(file_dialog.FileMode.ExistingFile)
+        dialog.setNameFilter.assert_called_with(config.dlg_open_filter)
 
     def test_cancel_returns_empty_result(self) -> None:
         config = SimpleNamespace(
@@ -430,14 +432,23 @@ class DialogSelectionTests(unittest.TestCase):
             dlg_open_filter="",
             dlg_open_limit_to_initial_dir=dialog_open.LIMIT_MODE_ALL,
         )
-        with mock.patch.object(
-            dialog_open.QFileDialog,
-            "getExistingDirectory",
-            return_value="",
-        ):
-            result = dialog_open._open_selection_dialog(config, ".")
+        owner = mock.Mock()
+        with mock.patch.object(dialog_open, "QFileDialog") as factory:
+            dialog = factory.return_value
+            dialog.exec.return_value = dialog_open.QDialog.DialogCode.Rejected
+            result = dialog_open._open_selection_dialog(config, ".", owner)
 
         self.assertEqual(result, "")
+        dialog.setFileMode.assert_called_once_with(factory.FileMode.Directory)
+        dialog.setOption.assert_called_once_with(factory.Option.ShowDirsOnly, True)
+        dialog.windowHandle.return_value.setTransientParent.assert_called_once_with(owner)
+        dialog.selectedFiles.assert_not_called()
+
+    def test_dialog_without_owner_runs_without_native_parent(self) -> None:
+        dialog = mock.Mock()
+        dialog_open._exec_dialog(dialog, None)
+        dialog.winId.assert_not_called()
+        dialog.exec.assert_called_once_with()
 
 
 class ContextResultTests(unittest.TestCase):

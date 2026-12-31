@@ -272,14 +272,14 @@ def log_selected_branch(branch_name: str, target_id: str) -> None:
 
 def log_compact_condition(result: str) -> None:
     """Report the selected dialog value in one line with a PySM status icon."""
-    safe_result = html.escape(result)
+    safe_result = html.escape(result).upper()
     if result == "yes":
-        logger.info("%s Выбор пользователя [<i>%s</i>]", icon_ok, safe_result)
+        logger.info("%s <b>ВЫБОР ПОЛЬЗОВАТЕЛЯ [<i>%s</i>]</b>", icon_ok, safe_result)
     elif result == "no":
-        logger.info("%s Выбор пользователя [<i>%s</i>]", icon_error, safe_result)
+        logger.info("%s <b>ВЫБОР ПОЛЬЗОВАТЕЛЯ [<i>%s</i>]</b>", icon_error, safe_result)
     else:
         logger.warning(
-            "%s Выбор пользователя [<i>%s</i>] — переход не назначен",
+            "%s <b>ВЫБОР ПОЛЬЗОВАТЕЛЯ [<i>%s</i>] — переход не назначен</b>",
             icon_warning,
             safe_result,
         )

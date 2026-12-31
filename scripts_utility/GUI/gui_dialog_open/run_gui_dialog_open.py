@@ -31,7 +31,8 @@ except ImportError:
 
 
 try:
-    from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
+    from PySide6.QtGui import QWindow
+    from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 except ImportError:
     print("Ошибка: для работы этого скрипта требуется PySide6.", file=sys.stderr)
     print("Пожалуйста, установите его: pip install PySide6", file=sys.stderr)
@@ -235,10 +236,60 @@ def _determine_initial_directory(config: argparse.Namespace) -> tuple[str, bool]
     return _normalized_absolute_path("."), False
 
 
+def _pysm_window() -> QWindow | None:
+    """Возвращает Qt-обёртку существующего окна PySM из процесса запуска."""
+
+    if sys.platform != "win32":
+        return None
+
+    import ctypes
+
+    from pysm_lib.pysm_dialog_owner import OWNER_ENV
+
+    try:
+        hwnd = int(os.environ.get(OWNER_ENV, "0"))
+        if hwnd > 0 and ctypes.windll.user32.IsWindow(ctypes.c_void_p(hwnd)):
+            return QWindow.fromWinId(hwnd)
+    except (ValueError, OverflowError, OSError) as error:
+        logger.warning("Не удалось связать диалог с PySM: %s", error)
+    return None
+
+
+def _exec_dialog(dialog: QDialog, owner: QWindow | None) -> int:
+    """Передаёт системному диалогу окно, которому Windows вернёт фокус."""
+
+    if owner is not None:
+        # winId() создаёт windowHandle до exec(). Скрытый QWidget между
+        # диалогом и PySM не может получить фокус при закрытии диалога.
+        dialog.winId()
+        dialog.windowHandle().setTransientParent(owner)
+    return dialog.exec()
+
+
+def _select_path(
+    config: argparse.Namespace, initial_dir: str, owner: QWindow | None
+) -> str:
+    """Показывает системное окно выбора одного файла или папки."""
+
+    dialog = QFileDialog(None, config.dlg_open_title, initial_dir)
+    if config.dlg_open_type == "file":
+        dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
+        dialog.setNameFilter(config.dlg_open_filter)
+    else:
+        dialog.setFileMode(QFileDialog.FileMode.Directory)
+        dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
+
+    if _exec_dialog(dialog, owner) != QDialog.DialogCode.Accepted:
+        return ""
+    paths = dialog.selectedFiles()
+    return paths[0] if paths else ""
+
+
 def _show_outside_initial_dir_warning(
     selected_path: str,
     initial_dir: str,
     limit_mode: str,
+    owner: QWindow | None,
 ) -> None:
     """Сообщает пользователю, что выбранный путь находится вне разрешённой папки."""
 
@@ -261,28 +312,17 @@ def _show_outside_initial_dir_warning(
             f"Выбранный объект:\n{selected_path}"
         ),
     )
-    message_box.exec()
+    _exec_dialog(message_box, owner)
 
 
-def _open_selection_dialog(config: argparse.Namespace, initial_dir: str, parent=None) -> str:
+def _open_selection_dialog(
+    config: argparse.Namespace, initial_dir: str, owner: QWindow | None = None
+) -> str:
     """Открывает диалог и возвращает допустимый выбранный путь либо пустую строку."""
 
     limit_mode = _normalize_limit_mode(config.dlg_open_limit_to_initial_dir)
     while True:
-        if config.dlg_open_type == "file":
-            selected_path, _ = QFileDialog.getOpenFileName(
-                parent=parent,
-                caption=config.dlg_open_title,
-                dir=initial_dir,
-                filter=config.dlg_open_filter,
-            )
-        else:
-            selected_path = QFileDialog.getExistingDirectory(
-                parent=parent,
-                caption=config.dlg_open_title,
-                dir=initial_dir,
-            )
-
+        selected_path = _select_path(config, initial_dir, owner)
         if not selected_path:
             return ""
 
@@ -290,7 +330,7 @@ def _open_selection_dialog(config: argparse.Namespace, initial_dir: str, parent=
         if _is_selection_allowed(selected_path, initial_dir, limit_mode):
             return selected_path
 
-        _show_outside_initial_dir_warning(selected_path, initial_dir, limit_mode)
+        _show_outside_initial_dir_warning(selected_path, initial_dir, limit_mode, owner)
 
 
 def _prepare_context_result(
@@ -317,8 +357,6 @@ def main() -> None:
         sys.exit(1)
 
     q_app = QApplication.instance() or QApplication(sys.argv)
-    from pysm_lib.pysm_dialog_owner import install_dialog_owner
-    install_dialog_owner(q_app)
 
     try:
         initial_dir, is_configured_initial_dir = _determine_initial_directory(config)
@@ -336,10 +374,7 @@ def main() -> None:
         sys.exit(1)
 
     logger.info(f"<b>{config.dlg_open_title}</b>")
-    from pysm_lib.pysm_dialog_owner import attach_to_pysm
-    owner = QWidget()
-    attach_to_pysm(owner)
-    selected_path = _open_selection_dialog(config, initial_dir, owner)
+    selected_path = _open_selection_dialog(config, initial_dir, _pysm_window())
     if not selected_path:
         logger.critical(format_error("Операция отменена пользователем<br>"))
         sys.exit(1)
