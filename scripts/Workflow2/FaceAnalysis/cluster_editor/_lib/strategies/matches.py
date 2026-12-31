@@ -1,11 +1,10 @@
 
 import logging
-from math import isfinite
 from typing import Dict, List, Optional
 from pathlib import Path
 from collections import defaultdict
 
-from _common.match_candidate import CANDIDATE_KEY
+from _common.match_candidate import current_portrait_candidate, get_report_match_distance
 from ..data_models import ImageRecord, Face
 from .base import EditorStrategy, natural_sort_key
 
@@ -14,16 +13,7 @@ logger = logging.getLogger(__name__)
 
 def saved_portrait_candidate(face: Face, revision: Optional[str]) -> Optional[dict]:
     """Возвращает только подсказку для загруженной версии эталонов и векторов."""
-    candidate = face.extra_data.get(CANDIDATE_KEY)
-    if not (revision and isinstance(candidate, dict)
-            and candidate.get('input_revision') == revision
-            and type(candidate.get('cluster_label')) is int
-            and isinstance(candidate.get('student_id'), str)):
-        return None
-    distance = candidate.get('distance')
-    if type(distance) in (float, int) and isfinite(distance):
-        return candidate
-    return None
+    return current_portrait_candidate(face.extra_data, revision)
 
 
 def has_assigned_person(record: ImageRecord, cluster_id: Optional[str], student_id: str = "",
@@ -191,79 +181,43 @@ class MatchesModeStrategy(EditorStrategy):
         *,
         candidate_revision: Optional[str] = None,
     ) -> Dict[Path, object]:
+        """Дополняет основной JSON только отчётом о неопознанных лицах."""
         json_path = paths_config.get("json_path")
         if not json_path:
             raise ValueError("Не задан путь основного JSON-файла.")
-        
-        work_dir = json_path.parent
-        matches_path = work_dir / "matches_portrait_to_group.json"
-        error_path = work_dir / "error_matches.json"
-        
-        output_matches = dict()
-        clusters = self.get_clusters(records)
-        sorted_ids = sorted(clusters.keys(), key=lambda x: int(x) if x.isdigit() else 9999)
-        
-        for cid in sorted_ids:
-            if cid in ["-1", "group"]: continue
-            files = self.get_files_for_cluster(cid, records)
-            reference_student_id = clusters[cid][0].student_id if clusters[cid] else None
-            if not reference_student_id:
-                raise ValueError(f"У эталонного кластера {cid} отсутствует student_id.")
-            
-            group_photos_data = list()
-            for fname in files:
-                rec = records[fname]
-                if rec.image_type == 'portrait' and rec.faces and rec.faces[0].cluster_label is not None:
-                    continue
-                min_dist = 0.0
-                for f in rec.faces:
-                    lbl = f.extra_data.get('matched_portrait_cluster_label')
-                    if lbl is not None and str(lbl) == cid:
-                        if f.student_id != reference_student_id:
-                            raise ValueError(
-                                f"{fname}: student_id {f.student_id!r} не совпадает с "
-                                f"эталонным ID {reference_student_id} кластера {cid}."
-                            )
-                        min_dist = f.extra_data.get('match_distance', 0.0)
-                        break
-                
-                group_photos_data.append({
-                    "filename": fname,
-                    "min_distance": round(float(min_dist), 4),
-                    "num_faces": 1
-                })
-            
-            output_matches[cid] = {
-                "student_id": reference_student_id,
-                "group_photos": group_photos_data
-            }
 
-        unmatched_files = list()
+        error_path = json_path.with_name("error_matches.json")
+        unmatched_files = []
         total_errors = 0
         for filename, record in records.items():
-            is_group_record = record.image_type == 'group'
-            if is_group_record:
-                unmatched_faces = list()
-                for i, face in enumerate(record.faces):
-                    if face.extra_data.get('matched_portrait_cluster_label') is None:
-                        candidate = saved_portrait_candidate(face, candidate_revision)
-                        distance = (candidate['distance'] if candidate is not None
-                                    else face.extra_data.get('match_distance', 1.0))
-                        unmatched_faces.append({
-                            "face_index": i, 
-                            "nearest_match_distance": round(float(distance), 4)
-                        })
-                
-                if unmatched_faces:
-                    total_errors += len(unmatched_faces)
-                    unmatched_files.append({
-                        "filename": filename,
-                        "unmatched_count": len(unmatched_faces),
-                        "faces": unmatched_faces
-                    })
+            if record.image_type != 'group':
+                continue
+
+            unmatched_faces = []
+            for i, face in enumerate(record.faces):
+                if face.extra_data.get('matched_portrait_cluster_label') is not None:
+                    # При ручном назначении дистанция отсутствует.
+                    if 'match_distance' in face.extra_data:
+                        try:
+                            float(face.extra_data['match_distance'])
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError(f"{filename}: неверный match_distance лица {i}.") from exc
+                    continue
+
+                unmatched_faces.append({
+                    "face_index": i,
+                    "nearest_match_distance": get_report_match_distance(face.extra_data, candidate_revision),
+                })
+
+            if unmatched_faces:
+                total_errors += len(unmatched_faces)
+                unmatched_files.append({
+                    "filename": filename,
+                    "unmatched_count": len(unmatched_faces),
+                    "faces": unmatched_faces,
+                })
 
         return {
-            matches_path: output_matches,
             error_path: {
                 "description": "Manually updated via Cluster Editor",
                 "unmatched_files": unmatched_files,

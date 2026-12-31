@@ -69,7 +69,7 @@ def write_json(path, value):
 def snapshot(path):
     """Compare file contents without depending on the temporary root."""
     return {str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in path.rglob("*") if p.is_file()}
+            for p in path.rglob("*") if p.is_file() and ".thumbnails" not in p.parts}
 
 
 class StageTests(unittest.TestCase):
@@ -95,7 +95,7 @@ class StageTests(unittest.TestCase):
         ]})
         self.roster = load_roster(self.list_file)
         self.selection = self.analysis / "photo_selection.json"
-        self.assignment = self.analysis / "photo_assignments.json"
+        self.assignment = self.dest / "photo_assignments.json"
         self.document = SelectionDocument("A7K3", "Класс", "SCHOOL")
         self.document.apply("A7K3-S001", ["901256"], source="manual")
         save_document(self.selection, self.document)
@@ -144,6 +144,15 @@ class StageTests(unittest.TestCase):
                       source_dir=self.source, dest_dir=self.dest, exclude_dirs=("Masks",))
         values.update(overrides)
         return values
+
+    def build_plan(self):
+        return core.build_assignments(
+            student_list_file=self.list_file, analysis_dir=self.analysis, dest_dir=self.dest,
+        )
+
+    def photo_snapshot(self):
+        return {key: value for key, value in snapshot(self.dest).items()
+                if key not in {"photo_assignments.json", "photo_assignments.json.bak"}}
 
     def copy_config(self):
         """Use the same minimal contract as a fresh copying instance in PySM."""
@@ -289,7 +298,7 @@ class StageTests(unittest.TestCase):
 
     def test_save_revalidates_analysis_and_destination_before_publication(self):
         self.image(self.dest / "IMG_901256.jpg")
-        result = core.build_assignments(**self.inputs())
+        result = self.build_plan()
         self.assignment.write_bytes(b"previous assignments")
         self.info["IMG_901256.jpg"]["location_name"] = "changed"
         write_json(self.analysis / "info_faces.json", self.info)
@@ -299,15 +308,45 @@ class StageTests(unittest.TestCase):
 
         self.info["IMG_901256.jpg"]["location_name"] = "portrait"
         write_json(self.analysis / "info_faces.json", self.info)
-        result = core.build_assignments(**self.inputs())
+        result = self.build_plan()
         self.image(self.dest / "IMG_901270.jpg")
         with self.assertRaises(ValueError):
             core.save_assignments(self.assignment, result)
         self.assertEqual(self.assignment.read_bytes(), b"previous assignments")
 
+    def test_only_album_photos_and_plan_are_used(self):
+        from psd_tools import PSDImage
+
+        legacy = self.analysis / "photo_assignments.json"
+        legacy.write_bytes(b"obsolete")
+        self.image(self.source / "PH_IMG_901270.jpg")
+        self.image(self.analysis / "JPG/IMG_901256.jpg")
+        self.assertIn("assignment_layout_file_missing",
+                      {i.code for i in core.publishability_issues(self.build_plan())})
+        target = self.dest / "retouched_901256.PSD"
+        PSDImage.new("RGB", (100, 80)).save(target)
+        self.image(self.dest / "Base_901256.jpg")
+        self.image(self.dest / "A_901256.JPEG")
+        (self.dest / "901256.CR3").touch()
+        config = self.config()
+        del config.source_dir, config.exclude_dirs
+        window = self.open_window(AssignmentsWindow, config)
+        self.assertEqual(window._find_preview("901256"), target)
+        self.click(window, "Создать план вёрстки")
+        self.assertEqual(json.loads(self.assignment.read_bytes())["assignments"],
+                         {"A7K3-S001": {"portrait": ["901256"]}})
+        self.assertEqual(legacy.read_bytes(), b"obsolete")
+
+    def test_preview_prefers_jpg_then_filename_without_changing_the_plan(self):
+        target = self.dest / "IMG_901256.JPG"
+        for path in (self.dest / "A_901256.jpeg", self.dest / "IMG_901256_База.jpg", target):
+            self.image(path)
+        window = self.open_window(AssignmentsWindow)
+        self.assertEqual(window._find_preview("901256"), target)
+
     def test_save_cannot_bypass_destination_inventory(self):
         self.image(self.dest / "IMG_901256.jpg")
-        result = core.build_assignments(**self.inputs())
+        result = self.build_plan()
         result.destination_inventory = None
         with self.assertRaisesRegex(ValueError, "Проверка целевых файлов"):
             core.save_assignments(self.assignment, result)
@@ -315,7 +354,7 @@ class StageTests(unittest.TestCase):
 
     def test_analysis_change_during_json_write_preserves_previous_plan(self):
         self.image(self.dest / "IMG_901256.jpg")
-        result = core.build_assignments(**self.inputs())
+        result = self.build_plan()
         self.assignment.write_bytes(b"previous plan")
         dump = core.json.dump
 
@@ -334,7 +373,7 @@ class StageTests(unittest.TestCase):
         self.document.apply("A7K3-S001", ["999999"], source="manual")
         save_document(self.selection, self.document)
         self.image(self.dest / "old/IMG_999999.jpg")
-        result = core.build_assignments(**self.inputs())
+        result = self.build_plan()
         self.assertEqual(result.records["999999"].location, "unknown")
         self.assertEqual(result.assignment_payload()["assignments"]["A7K3-S001"]["unknown"], ["999999"])
 
@@ -365,7 +404,7 @@ class StageTests(unittest.TestCase):
         write_json(self.analysis / "info_faces.json", self.info)
         self.file(variant)
         self.copy_now()
-        result = core.build_assignments(**self.inputs())
+        result = self.build_plan()
         self.assertFalse(result.has_errors, result.issues)
         self.assertEqual(result.assignments["A7K3-S001"], ["901256"])
         self.assertEqual(result.assignments["A7K3-S002"], ["901256"])
@@ -1082,13 +1121,22 @@ class StageTests(unittest.TestCase):
                     self.assertTrue(window.close())
                 question.assert_not_called()
 
+    def test_copy_ignores_cached_album_previews(self):
+        relative = ".thumbnails/album-v1/00/IMG_901256.jpg"
+        self.file(relative)
+        self.image(self.dest / relative)
+        record = copy_runner._calculate(self.copy_config()).records["901256"]
+        self.assertFalse(record.source_files)
+        self.assertFalse(record.destination_files)
+
     def test_copy_matches_original_with_raw_sidecars_and_photographer(self):
         for name in ["IMG_901256.CR3", "IMG_901256.xmp", "CaptureOne/Settings/IMG_901256.CR3.cos", "IMG_901256.jpg", "ph_IMG_901270.psd", "Masks/IMG_901256.png", "nested/Masks/IMG_901270.jpg"]:
             self.file(name)
-        new_result = core.build_assignments(**self.inputs())
+        new_result = self.build_plan()
         old_result = original_core.build_assignments(**self.inputs())
-        self.assertEqual(new_result.assignments, old_result.assignments)
-        self.assertEqual([vars(i) for i in new_result.issues], [vars(i) for i in old_result.issues])
+        self.assertEqual(new_result.assignments, {"A7K3-S001": ["901256"]})
+        self.assertIn("selected_file_missing", {i.code for i in new_result.issues})
+        self.assertFalse(new_result.records["901270"].photographer_selected)
         other_dest = self.root / "old-dest"
         old_summary = original_copy.copy_selected_files(old_result, self.source, other_dest)
         copy_result = copy_runner._calculate(self.copy_config())
@@ -1137,10 +1185,10 @@ class StageTests(unittest.TestCase):
                 self.assertEqual(raw.exists(), mode == "copy")
                 self.assertEqual(sidecar.exists(), mode == "copy")
                 self.assertTrue(other.exists())
-                plan = core.build_assignments(**self.inputs())
+                plan = self.build_plan()
                 self.assertFalse(plan.has_errors, plan.issues)
                 self.assertNotIn(target, plan.records["271787"].destination_files)
-                self.assertIn(self.dest / raw_name, plan.records["271787"].destination_files)
+                self.assertNotIn(self.dest / raw_name, plan.records["271787"].destination_files)
                 self.assertEqual(plan.records["271955"].destination_files, [])
                 self.assertEqual(plan.assignments["A7K3-S001"], ["271787"])
                 self.assertEqual(snapshot(self.analysis), before)
@@ -1184,7 +1232,7 @@ class StageTests(unittest.TestCase):
         self.assertTrue((self.dest / "IMG_901270.psd").is_file())
         outcome = self.worker("copy")
         self.assertTrue((self.dest / "IMG_901270.psd").is_file())
-        self.assertEqual(outcome.result.assignments["A7K3-S002"], ["901270"])
+        self.assertEqual(self.build_plan().assignments["A7K3-S002"], ["901270"])
 
     def test_unknown_location_and_unsafe_location(self):
         self.info["IMG_901256.jpg"].pop("location_name")
@@ -1242,7 +1290,7 @@ class StageTests(unittest.TestCase):
 
     def test_atomic_assignment_failure_preserves_previous_json(self):
         self.image(self.dest / "IMG_901256.jpg")
-        result = core.build_assignments(**self.inputs())
+        result = self.build_plan()
         self.assignment.write_bytes(b"old json")
         with patch.object(core.os, "replace", side_effect=OSError("test failure")):
             with self.assertRaises(OSError):
@@ -1267,7 +1315,7 @@ class StageTests(unittest.TestCase):
         self.copy_now(self.config(source_dir=str(export), dest_dir=str(album)))
         plan = self.open_window(AssignmentsWindow, self.config(source_dir=str(export), dest_dir=str(album)))
         self.click(plan, "Создать план вёрстки")
-        self.assertEqual(json.loads(self.assignment.read_text())["assignments"], {
+        self.assertEqual(json.loads((album / "photo_assignments.json").read_text())["assignments"], {
             "A7K3-S001": {"portrait": ["901256"], "group_photo_01": ["901270"]}, "A7K3-S002": {"group_photo_01": ["901270"]}})
         self.assertTrue(plan._album_readiness(plan.state.build_result)["ready"])
         self.assertEqual(before_selection, (self.selection.read_bytes(), file_signature(self.selection)))
@@ -1284,7 +1332,7 @@ class StageTests(unittest.TestCase):
         generator = ROOT / "scripts/Workflow2/InDesign/idsgn_spread_generator"
         sys.path.insert(0, str(generator))
         from common.data import load_children_data
-        children = load_children_data(self.list_file, self.assignment)
+        children = load_children_data(self.list_file, album / "photo_assignments.json")
         self.assertTrue(children)
 
     def virtual_window(self):
@@ -1306,7 +1354,7 @@ class StageTests(unittest.TestCase):
         self.assertLess(header.geometry().bottom(), window.preview.geometry().top())
         self.assertEqual(header.student_name.text(), "Иванова Анна")
         self.assertEqual(header.student_name.toolTip(), "Иванова Анна")
-        self.assertEqual(header.filename.text(), "IMG_901270.jpeg")
+        self.assertEqual(header.filename.text(), "PH_IMG_901270.jpg")
         choose = "Двойной щелчок — выбрать виртуальный кластер"
         restore = "Двойной щелчок — вернуть в исходный кластер"
         self.assertEqual(header.virtual.value.accessibleName(), "Не назначен")
@@ -1450,7 +1498,7 @@ class StageTests(unittest.TestCase):
         self.click(reopened, "Создать план вёрстки")
         self.assertEqual(self.assignment.with_suffix(".json.bak").read_bytes(), saved)
         self.assertEqual(json.loads(self.assignment.read_bytes())["virtual_locations"], ["virt_spread_01"])
-        self.assertEqual(snapshot(self.dest), original[0])
+        self.assertEqual(self.photo_snapshot(), original[0])
         for name, digest in original[1].items():
             self.assertEqual(hashlib.sha256((self.analysis / name).read_bytes()).hexdigest(), digest)
 
@@ -1517,72 +1565,40 @@ class StageTests(unittest.TestCase):
         self.assertFalse(window.state.build_result.virtual.moves)
         self.assertEqual(self.assignment.with_suffix(".json.bak").read_bytes(), before)
 
-    def test_virtual_context_and_save_on_close(self):
-        self.image(self.analysis / "JPG/IMG_901270.jpg")
+    def test_virtual_rename_and_save_on_close_use_only_plan(self):
         window = self.virtual_window()
         window._move_current("friends")
-        values = {"SCHOOL": {"portrait": "cover.jpg"}, "STREET": {"park": ""}}
-        context = self.log_context
-        context.get_structured.side_effect = lambda key, default=None: values.get(key.split(".")[-1], default)
-        context.set_structured.side_effect = lambda key, data, **kw: values.update({key.split(".")[-1]: data})
         with patch.object(window_base, "IS_MANAGED_RUN", True):
             self.click(window, "Создать план вёрстки")
-            self.assertEqual(values["SCHOOL"], {"portrait": "cover.jpg", "virt_friends": "IMG_901270.jpg"})
+            saved = json.loads(self.assignment.read_bytes())
+            self.assertEqual(saved["virtual_locations"], ["virt_friends"])
+            self.log_context.set_structured.assert_not_called()
             window._edit_column("virt_friends", "new")
             with patch.object(window, "_confirm_close", return_value=QMessageBox.StandardButton.Save):
                 window.close()
                 self.wait(lambda: window._worker is None and not window.isVisible())
-        self.assertEqual(values["SCHOOL"], {"portrait": "cover.jpg", "virt_new": "IMG_901270.jpg"})
-        self.assertEqual(values["STREET"], {"park": ""})
-        self.assertEqual(json.loads(self.assignment.read_bytes())["virtual_locations"], ["virt_new"])
+        saved = json.loads(self.assignment.read_bytes())
+        self.assertEqual(saved["virtual_locations"], ["virt_new"])
+        self.assertEqual(saved["assignments"]["A7K3-S001"]["virt_new"], ["901270"])
 
-    def test_virtual_catalog_cover_updates_on_resave_and_removal(self):
+    def test_virtual_resave_and_removal_are_independent_of_jpg_and_context(self):
         window = self.virtual_window()
         window._move_current("spread_01")
         window.student_location_table.restore_selection(("A7K3-S001", "portrait", "901256"))
         window._move_current("virt_spread_01")
         self.click(window, "Создать план вёрстки")
         original = self.assignment.read_bytes()
-        sources = {"SCHOOL": {"virt_spread_01": "", "virt_other": "keep.jpg"}}
-        self.log_context.get_structured.side_effect = lambda key, default=None: sources["SCHOOL"].copy()
-        self.log_context.set_structured.side_effect = lambda key, data, **kw: sources.update(SCHOOL=data)
-        self.image(self.analysis / "JPG/0/IMG_901256.jpg")
         self.image(self.analysis / "JPG/IMG_901270.jpg")
         with patch.object(window_base, "IS_MANAGED_RUN", True):
             self.click(window, "Создать план вёрстки")
-            self.assertEqual(sources["SCHOOL"]["virt_spread_01"], "IMG_901270.jpg")
-            self.image(self.analysis / "JPG/img_901256.JPEG")
-            self.click(window, "Создать план вёрстки")
-            self.assertEqual(sources["SCHOOL"]["virt_spread_01"], "img_901256.JPEG")
             self.assertEqual(self.assignment.read_bytes(), original)
-            # Windows keeps the test JPEG locked until the preview worker finishes.
-            window.preview.show_message("")
-            self.wait(lambda: window._image_pipeline.loader.is_idle)
-            (self.analysis / "JPG/img_901256.JPEG").unlink()
-            self.click(window, "Создать план вёрстки")
-            self.assertEqual(sources["SCHOOL"]["virt_spread_01"], "IMG_901270.jpg")
             window._edit_column("virt_spread_01", None)
             self.click(window, "Создать план вёрстки")
-            self.assertEqual(sources["SCHOOL"], {"virt_other": "keep.jpg"})
-
-    def test_virtual_context_retry_after_failed_sync_on_close(self):
-        window = self.virtual_window()
-        window._move_current("friends")
-        context = self.log_context
-        sources = {"portrait": "cover.jpg"}
-        context.get_structured.side_effect = lambda key, default=None: sources.copy()
-        with patch.object(window_base, "IS_MANAGED_RUN", True):
-            context.set_structured.side_effect = OSError("test failure")
-            with patch.object(window, "_confirm_close", return_value=QMessageBox.StandardButton.Save):
-                window.close()
-                self.wait(lambda: window._worker is None)
-            self.assertTrue(window.isVisible())
-            self.assertIn("test failure", window._context_notice)
-            self.assertEqual(json.loads(self.assignment.read_bytes())["virtual_locations"], ["virt_friends"])
-            context.set_structured.side_effect = lambda key, data, **kw: sources.update(data)
-            self.click(window, "Создать план вёрстки")
-            self.assertIn("синхронизированы", window._context_notice)
-            self.assertEqual(sources, {"portrait": "cover.jpg", "virt_friends": ""})
+            self.log_context.get_structured.assert_not_called()
+            self.log_context.set_structured.assert_not_called()
+        saved = json.loads(self.assignment.read_bytes())
+        self.assertNotIn("virtual_locations", saved)
+        self.assertNotIn("virt_spread_01", saved["assignments"]["A7K3-S001"])
 
     def test_virtual_invalid_plan_never_overwrites_and_refresh_recovers(self):
         self.image(self.dest / "IMG_901256.jpg")
@@ -1640,6 +1656,68 @@ class StageTests(unittest.TestCase):
         self.assertTrue(window.move_button.isEnabled())
         self.assertIn("Нет доступа", self.messages[-1])
 
+    def test_background_previews_do_not_block_save_or_resize(self):
+        from pysm_lib.pysm_image_cache import AlbumPreviewCache
+
+        self.image(self.dest / "IMG_901256.jpg")
+        self.image(self.dest / "PH_IMG_901270.jpeg")
+        expected = self.build_plan().assignment_payload()
+        gate = threading.Event()
+        decode = AlbumPreviewCache._decode_source
+
+        def blocked(cache, request):
+            gate.wait(5)
+            return decode(cache, request)
+
+        with patch.object(AlbumPreviewCache, "_decode_source", blocked):
+            try:
+                plan = self.open_window(AssignmentsWindow)
+                self.wait(lambda: plan.progress_bar.isVisible())
+                self.assertIn("Формирование превью", plan.progress_label.text())
+                self.assertEqual(plan.progress_bar.maximum(), 2)
+                self.assertTrue(plan.publish_button.isEnabled())
+                self.click(plan, "Создать план вёрстки")
+                self.assertEqual(json.loads(self.assignment.read_text(encoding="utf-8")), expected)
+                self.assertTrue(plan.progress_bar.isVisible())
+            finally:
+                gate.set()
+            self.wait(lambda: plan._image_pipeline.queue.is_idle)
+        self.assertFalse(plan.progress_bar.isVisible())
+        self.assertFalse((self.analysis / ".thumbnails").exists())
+        self.assertEqual(len(list((self.dest / ".thumbnails/album-v1").rglob("*.jpg"))), 2)
+        plan.photo_table.setCurrentItem(plan.photo_table.topLevelItem(0))
+        self.wait(lambda: not plan.preview.pixmap().isNull())
+        submitted = plan._image_pipeline.loader.stats.submitted
+        plan.resize(1450, 930)
+        plan.main_splitter.setSizes([660, 700])
+        QTest.qWait(130)
+        self.assertEqual(plan._image_pipeline.loader.stats.submitted, submitted)
+        self.assertEqual(plan._image_pipeline.cache.stats.source_decodes, 2)
+        self.assertEqual(self.build_plan().assignment_payload(), expected)
+
+    def test_close_while_checking_previews_cancels_pending_work(self):
+        from pysm_lib.pysm_image_cache import AlbumPreviewCache
+
+        self.image(self.dest / "IMG_901256.jpg")
+        gate, entered = threading.Event(), threading.Event()
+
+        def wait_for_release(cache, path):
+            entered.set()
+            gate.wait(5)
+            return True
+
+        with patch.object(AlbumPreviewCache, "needs_preview", wait_for_release):
+            try:
+                plan = self.open_window(AssignmentsWindow)
+                self.wait(entered.is_set)
+                plan.close()
+                self.assertFalse(plan._image_pipeline.is_closed)
+            finally:
+                gate.set()
+            self.wait(lambda: plan._image_pipeline.is_closed)
+            self.assertEqual(plan._image_pipeline.cache.stats.source_decodes, 0)
+            self.assertFalse(self.assignment.exists())
+
     def test_virtual_progress_appears_only_for_slow_operation_and_recovers(self):
         window = self.virtual_window()
         self.assertTrue(window.progress_bar.isHidden())
@@ -1691,7 +1769,7 @@ class StageTests(unittest.TestCase):
 
         self.assertEqual(json.loads(self.assignment.read_text(encoding="utf-8"))["assignments"],
                          {"A7K3-S001": {"new_location": ["901256"]}})
-        self.assertEqual(snapshot(self.dest), files_before)
+        self.assertEqual(self.photo_snapshot(), files_before)
         self.assertEqual(self.selection.read_bytes(), selection_before)
 
     def test_gui_jpg_refresh_after_reimport_and_report_export(self):
@@ -1751,7 +1829,7 @@ class StageTests(unittest.TestCase):
         save_document(self.selection, self.document)
         self.image(self.source / "IMG_901256.jpg")
         self.image(self.dest / "IMG_901256.jpg")
-        self.image(self.source / "PH_IMG_901270.jpg")
+        self.image(self.dest / "PH_IMG_901270.jpg")
         for number in ("901256", "901257", "901270"):
             self.image(self.analysis / f"JPG/IMG_{number}.jpg")
         window = self.open_window(AssignmentsWindow)
@@ -1767,10 +1845,10 @@ class StageTests(unittest.TestCase):
                          ["ФИО ученика", "group_photo_01", "portrait"])
         self.assertEqual(table.item(0, 2).text(), "901256\n901257")
         entries = table.item(0, 2).data(PHOTOS_ROLE)
-        self.assertEqual(entries[0].icon_names, ("PHOTO_PORTRAIT", "FOLDER", "FOLDER_VIRTUAL"))
+        self.assertEqual(entries[0].icon_names, ("PHOTO_PORTRAIT", "FOLDER_VIRTUAL"))
         self.assertEqual(entries[1].icon_names, ("PHOTO_PORTRAIT", "WARNING"))
         group = table.item(0, 1).data(PHOTOS_ROLE)[0]
-        self.assertEqual(group.icon_names, ("PHOTO_PORTRAIT", "CAMERA", "FOLDER"))
+        self.assertEqual(group.icon_names, ("PHOTO_PORTRAIT", "CAMERA", "FOLDER_VIRTUAL"))
         self.assertIn(str(self.dest / "IMG_901256.jpg"), entries[0].tooltip)
         self.assertEqual(table.item(1, 2).text(), "—")
         self.assertIn("Выбор отсутствует", table.item(1, 2).toolTip())
@@ -1789,7 +1867,7 @@ class StageTests(unittest.TestCase):
         point = QPoint(rect.left() + 95, rect.top() + 5 + line_height + line_height // 2)
         QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=point)
         self.assertEqual(table.selected_number(), "901257")
-        self.assertEqual(window.preview.image_path, self.analysis / "JPG/IMG_901257.jpg")
+        self.assertIsNone(window.preview.image_path)
         QTest.keyClick(table, Qt.Key.Key_Up)
         self.assertEqual(table.selected_number(), "901256")
         QTest.keyClick(table, Qt.Key.Key_Down)
@@ -1801,7 +1879,7 @@ class StageTests(unittest.TestCase):
         table = window.student_location_table
         table.setCurrentItem(table.item(0, 0))
         self.assertIn("Фотографии ученика", window.report.toPlainText())
-        self.assertEqual(window.preview.image_path, self.analysis / "JPG/IMG_901256.jpg")
+        self.assertEqual(window.preview.image_path, self.dest / "IMG_901256.jpg")
         table.setCurrentItem(table.item(1, 2))
         self.assertIn("Фотографии отсутствуют", window.report.toPlainText())
         self.assertIsNone(window.preview.image_path)
@@ -1828,7 +1906,7 @@ class StageTests(unittest.TestCase):
         self.click(window, "Обновить список")
         self.assertEqual(table.selection_key(), key)
         self.assertEqual([table.columnWidth(column) for column in range(1, table.columnCount())], location_widths)
-        self.assertEqual(window.preview.image_path, self.analysis / "JPG/IMG_901257.jpg")
+        self.assertIsNone(window.preview.image_path)
 
     def test_personal_matrix_keeps_full_names_when_locations_overflow(self):
         table = StudentLocationTable()
@@ -1862,7 +1940,7 @@ class StageTests(unittest.TestCase):
                          "Открыть папку с файлом", "Сведения об ученике", "Сведения о локации"} <= names)
         files = next(action.menu() for action in menu.actions() if action.text() == "Все файлы кадра")
         self.assertEqual({action.text() for action in files.actions()},
-                         {str(self.source / "IMG_901256.jpg"), str(self.dest / "IMG_901256.jpg")})
+                         {str(self.dest / "IMG_901256.jpg")})
         with patch.object(window, "_reveal_file") as reveal:
             next(action for action in menu.actions() if action.text() == "Открыть папку с файлом").trigger()
             reveal.assert_called_once_with(self.dest / "IMG_901256.jpg")
@@ -2026,7 +2104,7 @@ class StageTests(unittest.TestCase):
                     "--analysis_dir", str(self.analysis), "--session_name", "Класс",
                     "--photo_session", "SCHOOL"]
             if stage != "selection_import":
-                args += ["--source_dir", str(self.source), "--dest_dir", str(self.dest)]
+                args += ["--dest_dir", str(self.dest)]
             result = subprocess.run(args, cwd=self.root, capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             outcome = json.loads(result.stdout.splitlines()[-1])
@@ -2052,24 +2130,62 @@ class StageTests(unittest.TestCase):
             windows[0]._restore_window_state()
             warning.assert_not_called()
 
-    def test_optional_matches_and_unrecognized_selection(self):
+    def test_stale_matches_cannot_restore_removed_or_reassigned_faces(self):
+        self.image(self.dest / "IMG_901256.jpg")
+        self.image(self.dest / "PH_IMG_901270.jpg")
+        write_json(self.analysis / "matches_portrait_to_group.json", {
+            "32": {"student_id": "A7K3-S001", "group_photos": [{"filename": "IMG_901270.jpg"}]},
+        })
+        group = self.info["IMG_901270.jpg"]
+        group["faces"] = [{}]
+        write_json(self.analysis / "info_faces.json", self.info)
+        result = self.build_plan()
+        self.assertEqual(result.assignments, {"A7K3-S001": ["901256"]})
+        self.assertIn("photographer_photo_without_students", {i.code for i in result.issues})
+
+        group["faces"] = [{"student_id": "A7K3-S002", "manual_person_cluster": True,
+                           "matched_portrait_cluster_label": 32}]
+        write_json(self.analysis / "info_faces.json", self.info)
+        outcome = self.worker("build")
+        self.assertTrue(outcome.assignment_saved)
+        self.assertEqual(outcome.result.assignments, {
+            "A7K3-S001": ["901256"], "A7K3-S002": ["901270"],
+        })
+        saved = json.loads(self.assignment.read_text(encoding="utf-8"))["assignments"]
+        self.assertEqual(saved["A7K3-S001"], {"portrait": ["901256"]})
+        self.assertEqual(saved["A7K3-S002"], {"group_photo_01": ["901270"]})
+
+    def test_publication_ignores_damaged_and_changing_matches(self):
+        self.image(self.dest / "IMG_901256.jpg")
+        report = self.analysis / "matches_portrait_to_group.json"
+        report.write_text("{", encoding="utf-8")
+        original = workers.PhotoSelectionOperationWorker._build
+
+        def replace_report(worker):
+            result = original(worker)
+            write_json(report, {"unrelated": {}})
+            return result
+
+        with patch.object(workers.PhotoSelectionOperationWorker, "_build", replace_report):
+            outcome = self.worker("build")
+        self.assertFalse(outcome.outdated)
+        self.assertTrue(outcome.assignment_saved)
+
+    def test_unrecognized_selection_is_independent_of_recognition(self):
         self.info["IMG_901256.jpg"]["faces"] = [{"student_id": "A7K3-S002"}]
         write_json(self.analysis / "info_faces.json", self.info)
         self.file("IMG_901256.jpg")
-        result = core.build_assignments(**self.inputs())
+        result = self.build_plan()
         self.assertEqual(result.assignments["A7K3-S001"], ["901256"])
         self.assertIn("student_not_recognized", {i.code for i in result.issues})
-        # Even an empty optional file must preserve the baseline's interpretation.
-        write_json(self.analysis / "matches_portrait_to_group.json", {})
-        result = core.build_assignments(**self.inputs())
         old = original_core.build_assignments(**self.inputs())
         self.assertEqual(result.assignments, old.assignments)
-        self.assertEqual([vars(i) for i in result.issues], [vars(i) for i in old.issues])
+        self.assertEqual([vars(i) for i in result.issues if i.code != "selected_file_missing"], [vars(i) for i in old.issues])
 
     def test_partial_copy_failure_preserves_successes_and_cleans_temporary_file(self):
         self.file("IMG_901256.CR3")
         self.file("IMG_901256.xmp", b"xmp")
-        result = core.build_assignments(**self.inputs())
+        result = copy_runner._calculate(self.copy_config())
         original = copy_service.shutil.copy2
 
         def fail_sidecar(source, target):
@@ -2098,7 +2214,7 @@ class StageTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             parser = make_parser(stage)
             self.assertEqual(set(passport["command_line_args_meta"]), {a.dest for a in parser._actions if a.dest != "help"})
-            self.assertEqual(b"--source_dir" in result.stdout, stage != "selection_import")
+            self.assertEqual(b"--source_dir" in result.stdout, stage == "selection_copy")
             self.assertNotIn(b"--operation", result.stdout)
             self.assertNotIn(b"<b>", result.stdout)
 
@@ -2132,7 +2248,7 @@ class StageTests(unittest.TestCase):
                         "--student_list_file", str(self.list_file), "--analysis_dir", str(self.analysis),
                         "--session_name", "Класс", "--photo_session", "SCHOOL"]
                 if stage == "selection_assignments":
-                    args += ["--source_dir", str(self.source), "--dest_dir", str(self.dest)]
+                    args += ["--dest_dir", str(self.dest)]
             result = subprocess.run(args, cwd=self.root, env=env, capture_output=True,
                                     encoding="utf-8", timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

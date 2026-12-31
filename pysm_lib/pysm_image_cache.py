@@ -13,6 +13,8 @@ Typical setup::
     key = cache.key_for(request)
 """
 
+from .gui.image_cache.album import AlbumPreviewCache, AlbumPreviewQueue
+from .psd_decoder import decode_psd, psd_size
 from .gui.image_cache import (
     AsyncImageLoader,
     AsyncImageLoaderStats,
@@ -28,6 +30,10 @@ from .gui.image_cache import (
 )
 
 __all__ = [
+    "AlbumPreviewCache",
+    "AlbumPreviewQueue",
+    "decode_psd",
+    "psd_size",
     "AsyncImageLoader",
     "AsyncImageLoaderStats",
     "AsyncImageResult",

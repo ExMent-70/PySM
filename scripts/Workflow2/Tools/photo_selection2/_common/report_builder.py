@@ -91,7 +91,6 @@ class ReportMixin:
                 Path(self.config.analysis_dir),
                 "folder",
             ),
-            ResourceNode("Исходная папка с изображениями", Path(self.config.source_dir), "folder"),
             ResourceNode("Целевая папка", Path(self.config.dest_dir), "folder"),
         ])
         if readiness["ready"]:
@@ -154,11 +153,8 @@ class ReportMixin:
     def _add_virtual_summary(self, builder, result, editing):
         """Count personal placements separately from physical files."""
         virtual = result.virtual
-        if not editing:
-            if self._discarded:
-                builder.parts.append("<p>Несохранённые переносы отменены.</p>")
-            if self._context_notice:
-                builder.parts.append(f"<p>{escape(self._context_notice)}</p>")
+        if not editing and self._discarded:
+            builder.parts.append("<p>Несохранённые переносы отменены.</p>")
         if editing and self.manual_dirty:
             builder.parts.append("<p><b>Есть несохранённые изменения плана.</b></p>")
         if not virtual.names:
@@ -201,8 +197,7 @@ class ReportMixin:
                     status += f" Сохранено кластеров: {len(saved.names)}, переносов: {len(saved.moves)}."
                 except (OSError, ValueError) as error:
                     status += " " + str(error)
-            return (f"<p>Статус: НЕ ГОТОВО К ВЕРСТКЕ</p><p>{escape(status)}</p>"
-                    f"<p>{escape(self._context_notice)}</p>")
+            return f"<p>Статус: НЕ ГОТОВО К ВЕРСТКЕ</p><p>{escape(status)}</p>"
         builder = DashboardBuilder(icon_size=22)
         builder.add_list_zebra([
             ResourceNode(
@@ -210,7 +205,6 @@ class ReportMixin:
                 Path(self.config.analysis_dir),
                 "folder",
             ),
-            ResourceNode("Исходная папка с изображениями", Path(self.config.source_dir), "folder"),
             ResourceNode("Целевая папка", Path(self.config.dest_dir), "folder"),
         ])
         builder.parts.append(
@@ -392,14 +386,9 @@ class ReportMixin:
             source_labels.append("фотограф")
         source = " + ".join(source_labels) or "не определён"
         files = []
-        destination = Path(self.config.dest_dir).resolve()
         for relative, _origin, physical_paths in self._file_entries(record):
             for path in physical_paths:
-                try:
-                    path.resolve().relative_to(destination)
-                    origin_icon = pysm_icons.FOLDER_VIRTUAL(size=16) if pysm_icons else "▤"
-                except ValueError:
-                    origin_icon = pysm_icons.FOLDER(size=16) if pysm_icons else "▣"
+                origin_icon = pysm_icons.FOLDER_VIRTUAL(size=16) if pysm_icons else "▤"
                 reveal_file = self._report_action_link(path, "reveal-file", origin_icon)
                 open_file = self._report_action_link(path, "open-file", escape(str(relative)))
                 files.append(

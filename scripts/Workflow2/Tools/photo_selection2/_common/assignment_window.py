@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from .assignment_core import normalize_exclude_dirs
 from .constants import ITEM_NUMBER_ROLE, ITEM_PATHS_ROLE, ITEM_STUDENT_ROLE, ITEM_LOCATION_ROLE
 from .image_pipeline import PhotoSelectionImagePipeline
 from .models import PhotoSelectionSessionState
@@ -43,16 +42,21 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
         self.config = config
         self.roster = None
         self.selection_path = Path(config.analysis_dir) / "photo_selection.json"
-        self.assignment_path = Path(config.analysis_dir) / "photo_assignments.json"
+        self.assignment_path = Path(config.dest_dir) / "photo_assignments.json"
         self.state = PhotoSelectionSessionState()
         self._worker = None
         self._refresh_pending = False
         self._base_report_html = ""
-        self._preview_by_stem = {}
         self._final_log_emitted = False
         self._close_after_image_shutdown = False
         self.user_message_html = str(config.message or "")
-        self._image_pipeline = PhotoSelectionImagePipeline(Path(config.analysis_dir), parent=self)
+        self._image_pipeline = PhotoSelectionImagePipeline(Path(config.dest_dir), parent=self)
+        self._preview_progress = None
+        self._preview_check_timer = QTimer(self)
+        self._preview_check_timer.setSingleShot(True)
+        self._preview_check_timer.timeout.connect(self._show_preview_check)
+        self._image_pipeline.queue.progress.connect(self._on_preview_progress)
+        self._image_pipeline.queue.finished.connect(self._on_preview_finished)
         self._image_pipeline.shutdownFinished.connect(self._finish_deferred_close)
         self.setWindowTitle(config.title)
         self.resize(1280, 780)
@@ -90,7 +94,7 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
         self.placement = PlacementHeader()
         self.placement.hide()
         preview_layout.addWidget(self.placement)
-        self.preview = ImagePreviewLabel(self._image_pipeline.loader)
+        self.preview = ImagePreviewLabel(self._image_pipeline.loader, self._image_pipeline.cache)
         preview_layout.addWidget(self.preview, 1)
         self.right_splitter = QSplitter(Qt.Orientation.Vertical)
         self.right_splitter.addWidget(self.report)
@@ -105,8 +109,7 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
         self.personal_legend = QLabel(
             f"Выбор: {icons.PHOTO_PORTRAIT(size=16)} клиент &nbsp; "
             f"{icons.CAMERA(size=16)} фотограф &nbsp;&nbsp; "
-            f"Файл: {icons.FOLDER(size=16)} исходная папка &nbsp; "
-            f"{icons.FOLDER_VIRTUAL(size=16)} целевая папка &nbsp; "
+            f"{icons.FOLDER_VIRTUAL(size=16)} файл для вёрстки &nbsp; "
             f"{icons.WARNING(size=16)} файл не найден &nbsp; — выбор отсутствует"
         )
         self.personal_legend.setWordWrap(True)
@@ -138,12 +141,44 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
         self.editor.setEnabled(not busy)
         self.placement.cards.setEnabled(not busy)
         if busy:
+            self.progress_label.hide()
+            self.progress_bar.hide()
             self.progress_bar.setRange(0, 0)
             self.progress_timer.start(500)
         else:
             self.progress_timer.stop()
             self.progress_bar.hide()
             self.progress_label.hide()
+            self._display_preview_progress()
+
+    def _show_preview_check(self):
+        if self._worker is None and not self._image_pipeline.queue.is_idle:
+            self.progress_label.setText("Проверка кеша превью фотографий…")
+            self.progress_bar.setRange(0, 0)
+            self.progress_label.show()
+            self.progress_bar.show()
+
+    def _on_preview_progress(self, done, total, cached):
+        self._preview_check_timer.stop()
+        self._preview_progress = (done, total, cached)
+        self._display_preview_progress()
+
+    def _on_preview_finished(self):
+        self._preview_check_timer.stop()
+        self._preview_progress = None
+        if self._worker is None:
+            self.progress_label.hide()
+            self.progress_bar.hide()
+
+    def _display_preview_progress(self):
+        """Worker operations own the progress bar until the table is ready."""
+        if self._worker is not None or self._preview_progress is None:
+            return
+        done, total, cached = self._preview_progress
+        self.progress_label.setText(f"Формирование превью фотографий. В кеше: {cached}")
+        self._update_progress(done, total)
+        self.progress_label.show()
+        self.progress_bar.show()
 
     def perform_operation(self):
         self._start_operation(self.OPERATION)
@@ -162,6 +197,9 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
         except Exception as exc:
             self._operation_error(str(exc))
             return
+        if operation == "refresh":
+            self._image_pipeline.queue.cancel()
+            self._on_preview_finished()
         self.state.copy_summary = None
         self._set_busy(True)
         self._worker = worker
@@ -189,9 +227,8 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
                     menu.addAction("Сведения о локации", lambda: self._show_assignment_student_report(student, location=location))
             entry = table.selected_photo() if item is not None else None
             if entry is not None:
-                paths = sorted(entry.paths, key=lambda path: (
-                    not path.is_relative_to(Path(self.config.dest_dir)), str(path).casefold()))
-                target = paths[0] if paths else self._find_preview_jpg(entry.number)
+                paths = sorted(entry.paths, key=lambda path: path.name.casefold())
+                target = self._find_preview(entry.number)
                 self._add_file_actions(menu, target)
                 if paths:
                     files_menu = menu.addMenu("Все файлы кадра")
@@ -280,16 +317,11 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
     def _splitters(self) -> dict[str, QSplitter]:
         return {"main": self.main_splitter, "right": self.right_splitter}
 
-    def _exclude_dirs(self) -> list[str]:
-        return normalize_exclude_dirs(getattr(self.config, "exclude_dirs", "Masks"))
-
     def _operation_request(self) -> BuildRequest:
         return BuildRequest(
             student_list_file=Path(self.config.student_list_file),
             analysis_dir=Path(self.config.analysis_dir),
-            source_dir=Path(self.config.source_dir),
             dest_dir=Path(self.config.dest_dir),
-            exclude_dirs=tuple(self._exclude_dirs()),
             assignment_path=self.assignment_path,
             selection_signature=file_signature(self.selection_path),
             session_name=self.config.session_name,
@@ -345,18 +377,11 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
         self.publish_button.setEnabled(True)
         if self._saved_virtual is None:
             self._saved_virtual = deepcopy(outcome.result.virtual)
-        self._preview_by_stem = dict(outcome.preview_by_stem or {})
         if outcome.copy_summary is not None:
             self.state.copy_summary = outcome.copy_summary
-        context_failed = False
         if outcome.assignment_saved:
             self.state.assignments_dirty = False
-            previous = self._saved_virtual.names
             self._saved_virtual = deepcopy(outcome.result.virtual)
-            if previous or outcome.result.virtual.names or self._pending_context_names:
-                context_failed = not self._sync_locations(outcome.result, previous)
-                if context_failed:
-                    self._close_on_save = False
         elif outcome.operation == "refresh" and self.OPERATION == "build":
             self.state.assignments_dirty = not self._assignment_file_matches_result(outcome.result)
         elif outcome.operation == "copy":
@@ -370,7 +395,13 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
         self.progress_timer.stop()
         self.progress_label.hide()
         self.progress_bar.hide()
-        if outcome.operation == "refresh" or context_failed:
+        if outcome.operation == "refresh":
+            if not self._refresh_pending:
+                self._preview_check_timer.start(500)
+                self._image_pipeline.queue.prepare(
+                    path for number in self._matrix_files
+                    if (path := self._find_preview(number)) is not None
+                )
             return
         if not outcome.assignment_saved:
             conflicts = outcome.result.virtual.conflicts(outcome.result.real_names)
@@ -520,7 +551,7 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
             return None
         number = str(item.data(0, ITEM_NUMBER_ROLE) or "")
         if number:
-            return self._find_preview_jpg(number)
+            return self._find_preview(number)
         raw_paths = item.data(0, ITEM_PATHS_ROLE) or []
         paths = [Path(value) for value in raw_paths]
         destination = Path(self.config.dest_dir)
@@ -537,7 +568,8 @@ class AssignmentWindow(VirtualEditorMixin, ReportMixin, AssignmentViewsMixin, Pr
 
         self._emit_final_log_once()
         self._save_window_state()
-        # A final layout resize must not queue another JPG after shutdown starts.
+        # Do not enqueue another preview during shutdown.
+        self._preview_check_timer.stop()
         self.preview.show_message("")
         if self._image_pipeline.shutdown():
             event.accept()

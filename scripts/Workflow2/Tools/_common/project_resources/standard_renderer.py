@@ -21,19 +21,7 @@ def _analysis_node(analysis) -> ResourceNode:
                 is_critical=False,
             ),
             ResourceNode(
-                "Фотографии для вёрстки",
-                analysis.photo_assignments_path,
-                "code",
-                is_critical=False,
-            ),
-            ResourceNode(
                 "info_faces.json", analysis.info_faces_path, "code", is_critical=False
-            ),
-            ResourceNode(
-                "matches_portrait_to_group.json",
-                analysis.matches_path,
-                "code",
-                is_critical=False,
             ),
             ResourceNode(
                 "error_matches.json", analysis.errors_path, "code", is_critical=False
@@ -161,10 +149,12 @@ def render_standard_html(
             ),
         ]
         photos_node = ResourceNode(
-            "Фото (PSD)", work_path / "Альбом" / "Фото", "folder"
+            "Фото (JPG/PSD)", work_path / "Альбом" / "Фото", "folder"
         )
         photos_node.children = [
-            ResourceNode(path.name, path, "folder")
+            ResourceNode(path.name, path, "folder", children=[
+                ResourceNode("План вёрстки", path / "photo_assignments.json", "code", is_critical=False)
+            ])
             for path in snapshot.photo_subfolders
         ]
         psd_nodes.append(photos_node)

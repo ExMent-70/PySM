@@ -72,9 +72,7 @@ class AnalysisResourceSnapshot:
     jpg_path: Path
     masks_path: Path
     photo_selection_path: Path
-    photo_assignments_path: Path
     info_faces_path: Path
-    matches_path: Path
     errors_path: Path
     html_report_path: Path
     capture_path: Path | None
@@ -113,15 +111,13 @@ class ProcessingSessionSnapshot:
     cluster_matches: bool
     info_faces_path: Path
     info_faces_exists: bool
-    matches_path: Path
-    matches_exists: bool
     errors_path: Path
     errors_exists: bool
     html_report_path: Path
     html_report_exists: bool
     photo_selection_path: Path
     photo_selection_exists: bool
-    photo_assignments_path: Path
+    photo_assignments_path: Path | None
     photo_assignments_exists: bool
     album_session_path: Path | None
     album_session_exists: bool

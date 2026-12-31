@@ -1,8 +1,8 @@
 {
-  "description": "Объединяет исходные файлы и результаты анализа двух фотосъёмок внутри одной сессии Capture One. По умолчанию выполняется только проверка.",
+  "description": "Объединяет исходные файлы и результаты анализа двух фотосъёмок внутри одной сессии Capture One. Сопоставляет портретные и ручные кластеры по student_id. В error_matches.json сохраняет последнюю известную дистанцию без повторной идентификации. По умолчанию выполняется только проверка.",
   "category": "Workflow2 / Инструменты",
   "author": "PySM",
-  "version": "v2.2026.11.29",
+  "version": "2.2026.12.30",
   "command_line_args_meta": {
     "session_dir": {
       "type": "dir_path",
@@ -20,6 +20,12 @@
       "type": "string",
       "description": "Имя добавляемой фотосъёмки.",
       "required": true
+    },
+    "reference_photo_session": {
+      "type": "string",
+      "description": "Имя съёмки с эталонными портретами, например {wf_portrait_session}. Для локальных эталонов укажите базовую съёмку. Внешний info_faces.json используется только для чтения.",
+      "required": false,
+      "default": ""
     },
     "source_action": {
       "type": "choice",

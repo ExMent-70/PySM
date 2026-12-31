@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QTreeWidgetItem
 
 from .assignment_core import (
     BuildResult, KNOWN_FILE_ICON_SUFFIXES, PhotoRecord,
-    index_records_by_student_location, is_excluded_relative_path,
+    index_records_by_student_location,
 )
 from .constants import ITEM_NUMBER_ROLE, ITEM_PATHS_ROLE, ITEM_STUDENT_ROLE, ITEM_LOCATION_ROLE
 try:
@@ -104,7 +104,6 @@ class AssignmentViewsMixin:
                 for relative, origin, physical_paths in files:
                     child = QTreeWidgetItem(parent, ("", "", origin, "", "", str(relative)))
                     child.setData(0, ITEM_PATHS_ROLE, [str(path) for path in physical_paths])
-                    self._set_file_origin_indicator(child, 2, origin)
                     child.setToolTip(5, "\n".join(str(path) for path in physical_paths))
                     self._set_file_icon(child, relative)
         finally:
@@ -141,52 +140,8 @@ class AssignmentViewsMixin:
         return text, full_list
 
     def _file_entries(self, record: PhotoRecord) -> list[tuple[Path, str, list[Path]]]:
-        grouped: dict[str, dict] = {}
-        source_dir = Path(self.config.source_dir)
-        destination_dir = Path(self.config.dest_dir)
-        exclude_dirs = tuple(self._exclude_dirs())
-
-        def add(path: Path, relative: Path, origin: str) -> None:
-            key = str(relative).casefold()
-            entry = grouped.setdefault(key, {
-                "relative": relative,
-                "origins": set(),
-                "paths": [],
-            })
-            entry["origins"].add(origin)
-            entry["paths"].append(path)
-
-        for path in record.source_files:
-            try:
-                relative = path.relative_to(source_dir)
-            except ValueError:
-                relative = Path(path.name)
-            if is_excluded_relative_path(relative, exclude_dirs):
-                continue
-            add(path, relative, "исходник")
-
-        for path in record.destination_files:
-            try:
-                relative = path.relative_to(destination_dir)
-            except ValueError:
-                relative = Path(path.name)
-            if is_excluded_relative_path(relative, exclude_dirs):
-                continue
-            add(path, relative, "целевая папка")
-
-        result = []
-        for entry in grouped.values():
-            origins = entry["origins"]
-            origin = (
-                "исходник + целевая папка"
-                if len(origins) > 1
-                else next(iter(origins))
-            )
-            result.append((entry["relative"], origin, entry["paths"]))
-        return sorted(
-            result,
-            key=lambda item: (item[0].suffix.casefold(), str(item[0]).casefold()),
-        )
+        return [(Path(path.name), "", [path])
+                for path in sorted(record.destination_files, key=lambda p: p.name.casefold())]
 
     @staticmethod
     def _warning_brush() -> QBrush:
@@ -232,25 +187,6 @@ class AssignmentViewsMixin:
             item.setIcon(column, AssignmentViewsMixin._combined_icon(icon_names))
         except Exception:
             logger.debug("Не удалось создать индикатор источника", exc_info=True)
-
-    @staticmethod
-    def _set_file_origin_indicator(item: QTreeWidgetItem, column: int, origin: str) -> None:
-        icon_names = []
-        hints = []
-        if "исходник" in origin:
-            icon_names.append("FOLDER")
-            hints.append("Файл расположен в исходной папке")
-        if "целевая папка" in origin:
-            icon_names.append("FOLDER_VIRTUAL")
-            hints.append("Файл расположен в целевой папке")
-        item.setText(column, "" if icon_names else "—")
-        item.setToolTip(column, "\n".join(hints))
-        if not pysm_icons or not icon_names:
-            return
-        try:
-            item.setIcon(column, AssignmentViewsMixin._combined_icon(icon_names))
-        except Exception:
-            logger.debug("Не удалось создать индикатор расположения файла", exc_info=True)
 
     @staticmethod
     def _combined_icon(icon_names: list[str]) -> QIcon:

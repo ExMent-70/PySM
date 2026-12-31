@@ -11,6 +11,11 @@ import re
 import tempfile
 from typing import Any, Iterable, TYPE_CHECKING, Callable
 
+from scripts.Workflow2._common.layout_photo_files import (
+    LAYOUT_READY_SUFFIXES,
+    PHOTO_NUMBER,
+    photo_file_stem as _photo_file_stem,
+)
 from .virtual_locations import VirtualLocations
 
 if TYPE_CHECKING:
@@ -19,14 +24,8 @@ if TYPE_CHECKING:
 
 SCHEMA_VERSION = 1
 ASSIGNMENTS_SCHEMA_VERSION = 2
-PHOTO_NUMBER_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
-CAPTURE_ONE_UUID_SUFFIX_RE = re.compile(
-    r"\.\[[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\](?=(?: \(\d+\))?$)",
-    re.IGNORECASE,
-)
 STUDENT_ID_RE = re.compile(r"^(?P<list_id>[A-HJ-NP-Z2-9]{4})-S\d{3}$")
 PHOTOGRAPHER_PREFIX = "PH_"
-LAYOUT_READY_SUFFIXES = {".jpg", ".jpeg", ".psd"}
 KNOWN_FILE_ICON_SUFFIXES = {
     ".arw", ".cr2", ".cr3", ".dng", ".jpeg", ".jpg",
     ".nef", ".psd", ".raf", ".xmp",
@@ -135,7 +134,7 @@ class BuildResult:
 
 
 def extract_photo_numbers(value: str) -> list[str]:
-    return list(dict.fromkeys(PHOTO_NUMBER_RE.findall(str(value))))
+    return list(dict.fromkeys(PHOTO_NUMBER.findall(str(value))))
 
 
 def normalize_exclude_dirs(values: Iterable[str] | str) -> list[str]:
@@ -151,10 +150,11 @@ def normalize_exclude_dirs(values: Iterable[str] | str) -> list[str]:
 
 
 def is_excluded_relative_path(relative: Path, exclude_dirs: Iterable[str] | str) -> bool:
-    """Return True when any parent directory is listed in exclude_dirs."""
+    """Exclude service previews even without explicit user exclusions."""
     excluded = {
         value.casefold() for value in normalize_exclude_dirs(exclude_dirs)
     }
+    excluded.add(".thumbnails")
     return any(part.casefold() in excluded for part in relative.parts[:-1])
 
 
@@ -266,41 +266,6 @@ def _build_records(
     return records
 
 
-def _merge_matches(
-    matches: dict[str, Any],
-    records: dict[str, PhotoRecord],
-    roster_ids: set[str],
-    issues: list[Issue],
-) -> None:
-    for key, item in matches.items():
-        if not isinstance(item, dict):
-            issues.append(Issue(
-                "error", "invalid_match", f"matches[{key}] должен быть объектом."
-            ))
-            continue
-        student_id = str(item.get("student_id") or "").strip()
-        if student_id not in roster_ids:
-            issues.append(Issue(
-                "error",
-                "unknown_student",
-                f"matches[{key}]: неизвестный {student_id!r}.",
-            ))
-            continue
-        photos = item.get("group_photos", [])
-        if not isinstance(photos, list):
-            issues.append(Issue(
-                "error",
-                "invalid_group_photos",
-                f"matches[{key}].group_photos должен быть массивом.",
-            ))
-            continue
-        for photo in photos:
-            filename = str(photo.get("filename") if isinstance(photo, dict) else "")
-            number = extract_one_photo_number(filename)
-            if number and number in records:
-                records[number].recognized_student_ids.add(student_id)
-
-
 def _merge_selection(
     selection: dict[str, Any],
     list_id: str,
@@ -358,8 +323,7 @@ def _merge_selection(
                     number, PhotoRecord(number, f"IMG_{number}.jpg", "unknown")
                 )
             record.selected_student_ids.add(student_id)
-            # A portrait may have no recognition evidence in matches. Warn only
-            # when the frame does contain identified faces but not this student.
+            # Отсутствие распознанных лиц не отменяет выбор клиента.
             if (
                 record.recognized_student_ids
                 and student_id not in record.recognized_student_ids
@@ -370,13 +334,6 @@ def _merge_selection(
                     f"На выбранном кадре {number} не подтверждён {student_id}.",
                     number,
                 ))
-
-
-def _photo_file_stem(path: Path) -> str:
-    """Ignore Capture One UUID metadata when matching a physical file to a frame."""
-    # Example: frame_271787.cr3.[uuid].cot, optionally renamed to ...[uuid] (1).cot.
-    # Preserve the actual path and all digits outside the complete UUID suffix.
-    return CAPTURE_ONE_UUID_SUFFIX_RE.sub("", path.stem)
 
 
 def _scan_files(
@@ -447,7 +404,6 @@ def build_assignments(
     *,
     student_list_file: Path,
     analysis_dir: Path,
-    source_dir: Path,
     dest_dir: Path,
     exclude_dirs: Iterable[str] = (),
     stage: Callable[[str], None] = lambda _: None,
@@ -476,19 +432,9 @@ def build_assignments(
                 record.number,
             ))
         record.recognized_student_ids.intersection_update(roster_ids)
-    matches_path = analysis_dir / "matches_portrait_to_group.json"
-    if matches_path.is_file():
-        _merge_matches(
-            _load_object(matches_path, "matches_portrait_to_group.json"),
-            records,
-            roster_ids,
-            issues,
-        )
     stage("Обработка выбора клиентов…")
     selection = _load_object(analysis_dir / "photo_selection.json", "photo_selection.json")
     _merge_selection(selection, list_id, roster_ids, records, issues)
-    stage("Сканирование исходной папки…")
-    _scan_files(source_dir, records, issues, destination=False, exclude_dirs=exclude_dirs)
     _scan_files(
         dest_dir, records, issues, destination=True, exclude_dirs=exclude_dirs,
         paths=(path for path, _ in destination_inventory.inventory),
@@ -497,11 +443,11 @@ def build_assignments(
 
     for record in records.values():
         record.destination_root = dest_dir.absolute()
-        if record.selected_student_ids and not record.source_files and not record.destination_files:
+        if record.selected_student_ids and not record.destination_files:
             issues.append(Issue(
                 "warning",
                 "selected_file_missing",
-                f"Для выбранного номера {record.number} не найден ни один физический файл.",
+                f"Для выбранного номера {record.number} нет JPG/JPEG/PSD в папке альбома.",
                 record.number,
             ))
         if (

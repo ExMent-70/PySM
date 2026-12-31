@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 from pysm_lib.pysm_progress_reporter import tqdm
+from scripts.Workflow2.FaceAnalysis._common.match_candidate import get_report_match_distance
 
 
 class MergeError(Exception):
@@ -163,10 +164,24 @@ def _cluster_id(value, field: str):
     return value
 
 
+def _record_faces(record):
+    yield from record.get("faces", [])
+    yield from record.get("removed_faces", [])
+
+
 def _faces(records):
     for record in records.values():
-        yield from record.get("faces", [])
-        yield from record.get("removed_faces", [])
+        yield from _record_faces(record)
+
+
+def _is_portrait(record: dict) -> bool:
+    """Тип из редактора важнее числа лиц, в том числе для групп с одним лицом."""
+    kind = record.get("image_type")
+    if kind is None:
+        return record.get("face_count", len(record.get("faces", []))) == 1
+    if kind not in ("portrait", "group"):
+        raise MergeError(f"Некорректный image_type: {kind!r}")
+    return kind == "portrait"
 
 
 def _portrait_students(records: dict) -> tuple[dict, dict]:
@@ -174,7 +189,7 @@ def _portrait_students(records: dict) -> tuple[dict, dict]:
     by_cluster, by_student = {}, {}
     for name, record in records.items():
         faces = record.get("faces", [])
-        if len(faces) != 1 or record.get("face_count", len(faces)) != 1:
+        if len(faces) != 1 or not _is_portrait(record):
             continue
         face = faces[0]
         label = _cluster_id(face.get("cluster_label"), "cluster_label")
@@ -192,85 +207,142 @@ def _portrait_students(records: dict) -> tuple[dict, dict]:
     return by_cluster, by_student
 
 
-def _add_matched_students(records: dict, by_cluster: dict, by_student: dict) -> set[int]:
-    """Учитывает ссылки на портреты, в том числе из внешней съёмки."""
-    referenced = set()
-    for face in _faces(records):
-        label = _cluster_id(face.get("matched_portrait_cluster_label"), "matched_portrait_cluster_label")
-        if label is None or label < 0:
-            continue
-        student = face.get("student_id")
+@dataclass
+class _ClusterIndex:
+    """Номера действуют внутри съёмки, а student_id связывает съёмки."""
+
+    students: dict[int, str]
+    manual: set[int]
+    external: set[int]
+
+
+def _cluster_index(records: dict) -> _ClusterIndex:
+    """Проверяет связи внутри одной съёмки независимо от номеров в других съёмках."""
+    students, labels = _portrait_students(records)
+    portraits = set(students)
+    manual = set()
+    external = set()
+
+    def register(label, student):
         if not isinstance(student, str) or not student.strip():
             raise MergeError(f"Для сопоставленного кластера {label} не указан student_id")
         student = student.strip().upper()
-        if label in by_cluster and by_cluster[label] != student:
+        if students.setdefault(label, student) != student:
             raise MergeError(f"Кластеру {label} соответствуют разные ученики")
-        if student in by_student and by_student[student] != label:
+        if labels.setdefault(student, label) != label:
             raise MergeError(f"Ученик {student} связан с несколькими кластерами")
-        by_cluster[label], by_student[student] = student, label
-        referenced.add(label)
-    return referenced
+
+    for face in _faces(records):
+        label = _cluster_id(face.get("matched_portrait_cluster_label"), "matched_portrait_cluster_label")
+        is_manual = face.get("manual_person_cluster") is True
+        if label is not None and label < 0:
+            raise MergeError("Отрицательная метка сопоставления не поддерживается")
+        if label is None:
+            if is_manual:
+                raise MergeError("У ручного кластера отсутствует корректный номер")
+            continue
+        register(label, face.get("student_id"))
+        if is_manual:
+            manual.add(label)
+        elif label not in portraits:
+            external.add(label)
+    if manual & (portraits | external):
+        raise MergeError("Ручной кластер конфликтует с портретным в одной съёмке")
+
+    return _ClusterIndex(students, manual, external)
 
 
-def merge_records(base: dict, incoming: dict, base_matches: dict | None = None) -> tuple[dict, list[str]]:
-    """Сохраняет ручные метки, сопоставляя портреты и именованные локации."""
-    result = _merge_dicts(base, copy.deepcopy(incoming), "info_faces.json")
-    incoming = {key: result[key] for key in incoming}
-    bclusters, bstudents = _portrait_students(base)
-    sclusters, sstudents = _portrait_students(incoming)
-    local_source_labels = set(sclusters)
-    _add_matched_students(base, bclusters, bstudents)
-    if base_matches is not None:
-        if not isinstance(base_matches, dict):
-            raise MergeError("Некорректный matches_portrait_to_group.json")
-        for label, profile in base_matches.items():
-            if not str(label).isdigit() or not isinstance(profile, dict) or not isinstance(profile.get("student_id"), str) or not profile["student_id"].strip():
-                raise MergeError(f"Некорректный портретный кластер в отчёте: {label}")
-            label, student = int(label), profile["student_id"].strip().upper()
-            if (label in bclusters and bclusters[label] != student) or (student in bstudents and bstudents[student] != label):
-                raise MergeError(f"Кластер {label} и student_id {student} расходятся с отчётом")
-            bclusters[label], bstudents[student] = student, label
-    external_source = _add_matched_students(incoming, sclusters, sstudents) - local_source_labels
-    used = set()
-    used.update(bclusters)
-    for face in _faces(base):
+def _used_labels(records: dict) -> set[int]:
+    labels = set()
+    for face in _faces(records):
         for key in ("cluster_label", "matched_portrait_cluster_label", "temp_cluster_label"):
             label = _cluster_id(face.get(key), key)
             if label is not None and label >= 0:
-                used.add(label)
-    source_labels = set()
-    for face in _faces(incoming):
-        for key in ("cluster_label", "matched_portrait_cluster_label", "temp_cluster_label"):
-            label = _cluster_id(face.get(key), key)
-            if label is not None and label >= 0:
-                source_labels.add(label)
+                labels.add(label)
+    return labels
+
+
+def merge_records(
+    base: dict, incoming: dict, reference: dict | None = None,
+) -> tuple[dict, list[str]]:
+    """Сопоставляет учеников по student_id. Из эталона берёт только номера портретов."""
+    result = copy.deepcopy(_merge_dicts(base, incoming, "info_faces.json"))
+    base_index = _cluster_index(base)
+    source_index = _cluster_index(incoming)
+    target = _portrait_students(reference)[1] if reference is not None else {}
+    reserved = set(target.values())
+    with_reference = set(target)
+    external = set()
+    manual = set()
+    for index in (base_index, source_index):
+        for label, student in index.students.items():
+            if label in index.manual:
+                manual.add(student)
+            elif label in index.external:
+                external.add(student)
+            else:
+                with_reference.add(student)
+
+    if reference is None and (external or manual - with_reference):
+        raise MergeError(
+            "Для внешних или ручных кластеров укажите reference_photo_session. "
+            "Если эталоны находятся в базовой съёмке, укажите её имя."
+        )
+    missing = external - with_reference
+    if missing:
+        raise MergeError("Не найдены эталонные портреты для: " + ", ".join(sorted(missing)))
+
+    # Резервируем даже эталоны без совпадений. Сохраняем свободные номера базы.
+    base_labels = _used_labels(base)
+    source_labels = _used_labels(incoming)
+    used = base_labels | reserved
+
     def fresh():
         value = max(used, default=-1) + 1
         used.add(value)
         return value
-    portrait_map = {}
-    for label in sorted(source_labels, key=lambda value: (value not in external_source, value)):
-        student = sclusters.get(label)
-        if student in bstudents:
-            portrait_map[label] = bstudents[student]
-        elif label in external_source:
-            if label in used:
-                raise MergeError(f"Внешний портретный кластер {label} конфликтует с базовой съёмкой")
-            portrait_map[label] = label
-            used.add(label)
-        else:
-            portrait_map[label] = fresh()
+
+    def map_clusters(labels, index, is_base):
+        mapping = {}
+        for label in sorted(labels):
+            student = index.students.get(label)
+            if student in target:
+                number = target[student]
+            elif is_base and label not in reserved:
+                number = label
+            elif label in index.manual and label not in used:
+                number = label
+                used.add(number)
+            else:
+                number = fresh()
+            mapping[label] = number
+            if student:
+                target[student] = number
+        return mapping
+
+    base_map = map_clusters(base_labels, base_index, True)
+    source_map = map_clusters(source_labels, source_index, False)
     temp_map = {label: fresh() for label in sorted(source_labels)}
-    for face in _faces(incoming):
-        for key in ("cluster_label", "matched_portrait_cluster_label", "temp_cluster_label"):
-            label = _cluster_id(face.get(key), key)
+    for name, record in result.items():
+        mapping = source_map if name in incoming else base_map
+        for face in _record_faces(record):
+            label = face.get("cluster_label")
             if label is not None and label >= 0:
-                face[key] = (temp_map if key == "temp_cluster_label" else portrait_map)[label]
-        label = face.get("matched_portrait_cluster_label")
-        if label is not None and label >= 0:
-            expected = {**{v: k for k, v in bstudents.items()}, **{portrait_map[k]: v for k, v in sclusters.items()}}.get(label)
-            if not expected or str(face.get("student_id") or "").strip().upper() != expected:
-                raise MergeError("Не удалось согласовать matched_portrait_cluster_label и student_id")
+                face["cluster_label"] = mapping[label]
+            temp = face.get("temp_cluster_label")
+            if name in incoming and temp is not None and temp >= 0:
+                face["temp_cluster_label"] = temp_map[temp]
+            match = face.get("matched_portrait_cluster_label")
+            if match is not None:
+                face["matched_portrait_cluster_label"] = mapping[match]
+                if face["student_id"].strip().upper() in with_reference:
+                    face.pop("manual_person_cluster", None)
+    notes = _merge_locations(base, {key: result[key] for key in incoming})
+    return result, notes
+
+
+def _merge_locations(base: dict, incoming: dict) -> list[str]:
+    """Перенумеровывает локации только в копиях добавляемых снимков."""
     location_names, location_ids = {}, set()
     for record in base.values():
         label = _cluster_id(record.get("location_cluster"), "location_cluster")
@@ -308,7 +380,7 @@ def merge_records(base: dict, incoming: dict, base_matches: dict | None = None) 
         label = record.get("location_cluster")
         if label is not None and label >= 0:
             record["location_cluster"] = location_map[label]
-    return result, notes
+    return notes
 
 
 def _embedding_pair(root: Path, kind: str):
@@ -350,103 +422,41 @@ def merge_embeddings(base: Path, source: Path, kind: str):
     return matrix, index
 
 
-def _build_matching_reports(records: dict, base_matches: dict, source_matches: dict, errors: dict) -> tuple[dict, dict]:
-    """Пересобирает отчёты из объединённых назначений, сохраняя пустые эталоны."""
-    if not all(isinstance(value, dict) for value in (base_matches, source_matches, errors)):
-        raise MergeError("Некорректный формат отчётов сопоставления")
-    labels: dict[int, str] = {}
-    students: dict[str, int] = {}
-    templates: dict[int, dict] = {}
-
-    def register(label, student):
-        label = _cluster_id(label, "matched_portrait_cluster_label")
-        if label is None or label < 0 or not isinstance(student, str) or not student.strip():
-            raise MergeError("Отчёт сопоставления содержит некорректный кластер или student_id")
-        student = student.strip().upper()
-        if (label in labels and labels[label] != student) or (student in students and students[student] != label):
-            raise MergeError(f"Несогласованные кластеры и student_id в отчёте: {label}, {student}")
-        labels[label], students[student] = student, label
-        return label
-
-    for key, value in base_matches.items():
-        if not isinstance(value, dict) or not str(key).isdigit() or not isinstance(value.get("group_photos", []), list):
-            raise MergeError(f"Некорректная запись matches_portrait_to_group.json: {key}")
-        label = register(int(key), value.get("student_id"))
-        templates[label] = value
-    for record in records.values():
-        faces = record.get("faces", [])
-        for face in faces:
-            match = _cluster_id(face.get("matched_portrait_cluster_label"), "matched_portrait_cluster_label")
-            if match is not None and match < 0:
-                raise MergeError("Отрицательная метка сопоставления не поддерживается")
-            if match is not None:
-                register(match, face.get("student_id"))
-        if len(faces) == 1:
-            label, student = faces[0].get("cluster_label"), faces[0].get("student_id")
-            if label is not None and label >= 0 and student:
-                register(label, student)
-    for key, value in source_matches.items():
-        if not isinstance(value, dict) or not str(key).isdigit() or not isinstance(value.get("group_photos", []), list):
-            raise MergeError(f"Некорректная запись matches_portrait_to_group.json: {key}")
-        student = value.get("student_id")
-        if not isinstance(student, str) or not student.strip():
-            raise MergeError(f"В отчёте кластера {key} отсутствует student_id")
-        student = student.strip().upper()
-        label = students.get(student)
-        if label is None:
-            label = register(max(labels, default=-1) + 1, student)
-        templates.setdefault(label, value)
-
-    matches = {}
-    for label, student in sorted(labels.items()):
-        row = copy.deepcopy(templates.get(label, {}))
-        row.update(student_id=student, group_photos=[])
-        matches[str(label)] = row
+def _build_error_report(records: dict, errors: dict) -> dict:
+    """Пересобирает только список неопознанных лиц по итоговым записям анализа."""
     unmatched_files = []
     for name, record in records.items():
-        faces = record.get("faces", [])
-        if len(faces) == 1 and faces[0].get("cluster_label") is not None:
+        if _is_portrait(record):
             continue
-        groups: dict[int, list[float]] = {}
         unmatched = []
-        for index, face in enumerate(faces):
-            label = face.get("matched_portrait_cluster_label")
-            distance = face.get("match_distance")
-            if label is None:
-                unmatched.append({"face_index": index, "nearest_match_distance": round(float(distance if distance is not None else 1.0), 4)})
-            elif label >= 0:
-                groups.setdefault(label, []).append(float(distance if distance is not None else 0.0))
-        for label, distances in groups.items():
-            matches[str(label)]["group_photos"].append({"filename": name, "min_distance": round(min(distances), 4), "num_faces": len(distances)})
+        for index, face in enumerate(record.get("faces", [])):
+            if face.get("matched_portrait_cluster_label") is not None:
+                continue
+            # Версия объединённых векторов ещё не известна: подсказка только историческая.
+            unmatched.append({
+                "face_index": index,
+                "nearest_match_distance": get_report_match_distance(face),
+            })
         if unmatched:
             unmatched_files.append({"filename": name, "unmatched_count": len(unmatched), "faces": unmatched})
-    result_errors = copy.deepcopy(errors)
-    result_errors.update(unmatched_files=unmatched_files, total=sum(item["unmatched_count"] for item in unmatched_files))
-    return matches, result_errors
+    return {
+        **errors,
+        "unmatched_files": unmatched_files,
+        "total": sum(item["unmatched_count"] for item in unmatched_files),
+    }
 
 
-def _check_matching_report_files(matches: dict, errors: dict, records: dict) -> None:
-    """Не теряет ссылки из существующих отчётов при пересборке."""
-    if not isinstance(matches, dict) or not isinstance(errors, dict) or not isinstance(errors.get("unmatched_files", []), list):
-        raise MergeError("Некорректный формат отчётов сопоставления")
-    photos = []
-    for row in matches.values():
-        if not isinstance(row, dict) or not isinstance(row.get("group_photos", []), list):
-            raise MergeError("Некорректный matches_portrait_to_group.json")
-        for photo in row.get("group_photos", []):
-            photos.append((photo, row.get("student_id")))
-    photos.extend((photo, None) for photo in errors.get("unmatched_files", []))
-    for photo, student in photos:
+def _check_error_report(errors: dict, records: dict) -> None:
+    """Не теряет ссылки на неизвестные кадры при пересборке error_matches.json."""
+    if not isinstance(errors, dict) or not isinstance(errors.get("unmatched_files", []), list):
+        raise MergeError("Некорректный формат error_matches.json")
+    for photo in errors.get("unmatched_files", []):
         if not isinstance(photo, dict) or photo.get("filename") not in records:
-            raise MergeError(f"Кадр из отчёта сопоставления отсутствует в info_faces.json: {photo!r}")
-        faces = records[photo["filename"]].get("faces", [])
-        if len(faces) == 1 and faces[0].get("cluster_label") is not None:
+            raise MergeError(f"Кадр из отчёта отсутствует в info_faces.json: {photo!r}")
+        record = records[photo["filename"]]
+        if _is_portrait(record):
             raise MergeError(f"В отчёте указан портретный кадр: {photo['filename']}")
-        if student is not None:
-            matches_student = any(face.get("matched_portrait_cluster_label") is not None and face.get("student_id") == student for face in faces)
-            if not matches_student:
-                raise MergeError(f"Сопоставление {student} отсутствует в info_faces.json: {photo['filename']}")
-        elif not any(face.get("matched_portrait_cluster_label") is None for face in faces):
+        if not any(face.get("matched_portrait_cluster_label") is None for face in record.get("faces", [])):
             raise MergeError(f"Несопоставленные лица отсутствуют в info_faces.json: {photo['filename']}")
 
 
@@ -465,6 +475,8 @@ class Plan:
     session: Path
     base_name: str
     source_name: str
+    reference_photo_session: str = ""
+    external_info: Path | None = None
     copies: dict[Path, Path] = field(default_factory=dict)
     generated: dict[Path, object] = field(default_factory=dict)
     snapshots: dict[Path, str] = field(default_factory=dict)
@@ -494,8 +506,10 @@ def _summarize_portraits(plan: Plan, base: dict, source: dict, merged: dict) -> 
             continue
         if count == 0:
             plan.no_faces += 1
-        elif count > 1:
+        elif not _is_portrait(record):
             plan.groups += 1
+        elif count != 1:
+            plan.unclassified += 1
         else:
             plan.portraits += 1
             label = faces[0].get("cluster_label")
@@ -523,11 +537,14 @@ def _is_editor_thumbnail(relative_path: Path) -> bool:
     return len(parts) >= 3 and parts[:2] == (".thumbnails", "cluster_editor-v1")
 
 
-def make_plan(session: Path, base_name: str, source_name: str) -> Plan:
+def make_plan(session: Path, base_name: str, source_name: str, reference_photo_session: str = "") -> Plan:
     """Проверяет данные и формирует план, не изменяя файлы съёмок."""
     _reject_link(session)
     session = session.resolve(strict=True)
-    for name in (base_name, source_name):
+    names = [base_name, source_name]
+    if reference_photo_session:
+        names.append(reference_photo_session)
+    for name in names:
         if not name or name in (".", "..") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith((".", " ")):
             raise MergeError(f"Некорректное имя съёмки: {name!r}")
     if base_name.casefold() == source_name.casefold():
@@ -543,6 +560,20 @@ def make_plan(session: Path, base_name: str, source_name: str) -> Plan:
                 f"{capture} или {analysis}"
             )
     plan = Plan(session, base_name, source_name, source_roots=[p for p in (cap_s, ana_s) if p.exists()])
+    plan.reference_photo_session = reference_photo_session
+    ref_key = reference_photo_session.casefold()
+    if reference_photo_session:
+        if ref_key == base_name.casefold():
+            ref_dir = ana_b
+        elif ref_key == source_name.casefold():
+            ref_dir = ana_s
+        else:
+            ref_dir = session / "Output" / f"Analysis_{reference_photo_session}"
+            plan.external_info = ref_dir / "info_faces.json"
+        _reject_link(ref_dir)
+        _reject_link(ref_dir / "info_faces.json")
+        if not (ref_dir / "info_faces.json").is_file():
+            raise MergeError(f"Нет info_faces.json эталонной съёмки: {ref_dir}")
     with tqdm(total=0, desc="Поиск файлов съёмок"):
         base_files = _walk(cap_b) + _walk(ana_b)
         source_files = _walk(cap_s) + _walk(ana_s)
@@ -552,6 +583,8 @@ def make_plan(session: Path, base_name: str, source_name: str) -> Plan:
         if repeated:
             raise MergeError(f"Номера кадров повторяются в обеих съёмках: {', '.join(sorted(repeated)[:10])}")
         all_files = base_files + source_files
+        if plan.external_info:
+            all_files.append(plan.external_info)
         total_size = sum(file.stat().st_size for file in all_files)
     with _byte_progress(total_size, "Проверка файлов") as progress:
         for file in all_files:
@@ -583,9 +616,17 @@ def make_plan(session: Path, base_name: str, source_name: str) -> Plan:
             plan.copies[dest] = src
     with tqdm(total=0, desc="Проверка результатов анализа и кластеров"):
         bdata, sdata = _records(ana_b / "info_faces.json"), _records(ana_s / "info_faces.json")
-        match_name, error_name = "matches_portrait_to_group.json", "error_matches.json"
-        reports_exist = any((root / name).exists() for root in (ana_b, ana_s) for name in (match_name, error_name))
-        base_matches, source_matches = _json(ana_b / match_name, {}), _json(ana_s / match_name, {})
+        reference = None
+        if plan.external_info:
+            reference = _records(plan.external_info)
+            if not _portrait_students(reference)[0]:
+                raise MergeError(f"В эталонной съёмке {reference_photo_session} нет портретов с student_id")
+        elif ref_key == base_name.casefold():
+            reference = bdata
+        elif ref_key == source_name.casefold():
+            reference = sdata
+        error_name = "error_matches.json"
+        errors_exist = any((root / error_name).exists() for root in (ana_b, ana_s))
         base_errors, source_errors = _json(ana_b / error_name, {}), _json(ana_s / error_name, {})
         known_names = {name.casefold() for name in sdata}
         plan.jpg_without_record = sum(
@@ -595,17 +636,15 @@ def make_plan(session: Path, base_name: str, source_name: str) -> Plan:
         )
         if (ana_s / "info_faces.json").exists():
             plan.analysis_present = True
-            if reports_exist:
-                _check_matching_report_files(base_matches, base_errors, bdata)
-                _check_matching_report_files(source_matches, source_errors, sdata)
-            merged, plan.notes = merge_records(bdata, sdata, base_matches if reports_exist else None)
+            if errors_exist:
+                _check_error_report(base_errors, bdata)
+                _check_error_report(source_errors, sdata)
+            merged, plan.notes = merge_records(bdata, sdata, reference)
             _summarize_portraits(plan, bdata, sdata, merged)
             plan.generated[ana_b / "info_faces.json"] = merged
-            if reports_exist:
-                matches, errors = _build_matching_reports(merged, base_matches, source_matches, base_errors or source_errors)
-                plan.generated[ana_b / match_name] = matches
-                plan.generated[ana_b / error_name] = errors
-        elif (ana_s / match_name).exists() or (ana_s / error_name).exists():
+            if errors_exist or any(f.get("matched_portrait_cluster_label") is not None for f in _faces(merged)):
+                plan.generated[ana_b / error_name] = _build_error_report(merged, base_errors or source_errors)
+        elif (ana_s / error_name).exists():
             raise MergeError("Для объединения отчётов сопоставления отсутствует исходный info_faces.json")
         for filename in ("info_faces_landmarks.json", "sync_state.json"):
             left, right = _json(ana_b / filename, {}), _json(ana_s / filename, {})
@@ -639,6 +678,11 @@ def _check_unchanged(plan: Plan) -> None:
     cap_b = plan.session / "Capture" / plan.base_name
     ana_b = plan.session / "Output" / f"Analysis_{plan.base_name}"
     current = set(_walk(cap_b) + _walk(ana_b))
+    if plan.external_info:
+        _reject_link(plan.external_info.parent)
+        _reject_link(plan.external_info)
+        if plan.external_info.is_file():
+            current.add(plan.external_info)
     for root in (plan.session / "Capture" / plan.source_name,
                  plan.session / "Output" / f"Analysis_{plan.source_name}"):
         current.update(_walk(root))
@@ -712,6 +756,8 @@ def recover(session: Path, base_name: str = "") -> list[str]:
 
 def apply_plan(plan: Plan, delete_source: bool = False) -> tuple[Path, list[str]]:
     """Публикует подготовленные данные и при необходимости удаляет источник."""
+    if delete_source and plan.reference_photo_session.casefold() == plan.source_name.casefold():
+        raise MergeError("Нельзя удалить эталонную съёмку. Выберите source_action=keep.")
     if delete_source and plan.unknown:
         raise MergeError("Удаление запрещено: есть нераспознанные файлы: " + ", ".join(map(str, plan.unknown[:5])))
     root = plan.session / ".pysm_photo_merge"

@@ -150,10 +150,12 @@ class MainWindow(QMainWindow):
                  num_workers: int, export_dir: str, win_state_var_name: str,
                  student_list_file: Optional[Path] = None,
                  working_img_dir: Optional[Path] = None,
-                 reference_img_dir: Optional[Path] = None):
+                 reference_img_dir: Optional[Path] = None,
+                 source_photos_dir: Optional[Path] = None):
         super().__init__()
         self.mode = mode
         self.num_workers = num_workers
+        self.source_photos_dir = source_photos_dir
         self.working_dir = working_dir
         self.student_list_file = student_list_file
         
@@ -173,7 +175,7 @@ class MainWindow(QMainWindow):
         )
         
         self.session_name = working_dir.parent.parent.name 
-        self.photo_session = working_dir.name.replace("Analysis_", "")
+        self.photo_session = working_dir.name.removeprefix("Analysis_")
        
         self._export_base_is_explicit = bool(export_dir)
         self.export_base_dir = (
@@ -325,7 +327,7 @@ class MainWindow(QMainWindow):
             self.working_img_dir_override,
         )
         self.session_name = self.working_dir.parent.parent.name
-        self.photo_session = self.working_dir.name.replace("Analysis_", "")
+        self.photo_session = self.working_dir.name.removeprefix("Analysis_")
         if not self._export_base_is_explicit:
             self.export_base_dir = self.working_dir.parent / self.session_name
         self.export_dir = (
@@ -395,14 +397,6 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка загрузки", msg)
             self.gallery_label.setText("Ошибка загрузки данных")
             return
-        
-        # Контракт обложек локаций хранится в структурированной переменной:
-        # sys_location_name.{photo_session}
-        if self.mode == 'location' and IS_MANAGED_RUN:
-            var_name = f"sys_location_name.{self.photo_session}"
-            covers_data = pysm_context.get_structured(var_name)
-            if covers_data and isinstance(covers_data, dict):
-                self.data_manager.ingest_location_covers(covers_data)
         
         self._refresh_left_panel()
         if self._pending_initial_cluster_id:
@@ -517,24 +511,18 @@ class MainWindow(QMainWindow):
         fname = None
         best_face = None
 
-        # Источник обложки зависит от режима редактора.
-        if self.mode == 'matches' and faces:
-            # В режиме Matches faces содержит Портреты (эталоны). 
-            # Берем файл оттуда напрямую.
-            fname = faces[0].filename
-        elif self.mode == 'location':
-             # В Location спрашиваем DataManager (поддержка ручных обложек)
-             fname = self.data_manager.get_representative_file({}, cid)
-        else:
-             # Cleaning / Face
-            if faces:
-                if self.mode in ['cleaning', 'face']:
-                    best_face = max(faces, key=lambda f: f.extra_data.get('det_score', 0.0) if f.extra_data else 0.0)
-                    fname = best_face.filename
-                else:
-                    fname = faces[0].filename
-
-        count = len(self.data_manager.get_files_for_cluster(dict(), cid))
+        files = self.data_manager.get_files_for_cluster({}, cid)
+        count = len(files)
+        if self.mode == 'location':
+            # Порядок галереи учитывает и кадры без обнаруженных лиц.
+            fname = files[0] if files else None
+        elif faces:
+            if self.mode in ('cleaning', 'face'):
+                best_face = max(faces, key=lambda f: f.extra_data.get('det_score', 0.0) if f.extra_data else 0.0)
+                fname = best_face.filename
+            else:
+                # В matches обложка берётся из эталонов, а не из текущей галереи.
+                fname = faces[0].filename
 
         item_data = {
             "id": cid, "name": name, "count": count, "pixmap": pixmap,
@@ -813,14 +801,6 @@ class MainWindow(QMainWindow):
         
         # Единая точка сохранения
         if self.data_manager.save_data():
-            # Обновление контекста (если нужно для Legacy)
-            if self.mode == 'location' and IS_MANAGED_RUN:
-                if not self._update_pysm_context():
-                    details = self.data_manager.last_error or "Не удалось сохранить обложки локаций."
-                    QMessageBox.critical(self, "Ошибка сохранения", details)
-                    return False
-                self.data_manager.mark_location_covers_saved()
-                
             if not silent:
                 msg = "Мусор удален, данные обновлены." if self.mode == 'cleaning' else "Сохранено."
                 QMessageBox.information(self, "Успех", msg)
@@ -896,8 +876,10 @@ class MainWindow(QMainWindow):
         self.btn_filter_album_photos.setToolTip(tooltip)
         if not checked:
             return
-        path = self.working_dir / "photo_assignments.json"
         try:
+            if self.source_photos_dir is None:
+                raise ValueError("Укажите папку Альбом/Фото в параметре source_photos_dir.")
+            path = self.source_photos_dir / self.photo_session / "photo_assignments.json"
             self.album_photo_numbers = load_album_photo_numbers(path)
         except ValueError as exc:
             QMessageBox.warning(self, "Фильтр фотографий альбома", str(exc))
@@ -907,7 +889,7 @@ class MainWindow(QMainWindow):
             return
         if self.album_photo_numbers is None:
             self.btn_filter_album_photos.setToolTip(f"{tooltip}\nФайл не найден: {path}")
-            QMessageBox.warning(self, "Фильтр фотографий альбома", f"Файл не найден: {path}")
+            QMessageBox.warning(self, "Фильтр фотографий альбома", f"Файл не найден: {path}\nСоздайте план в selection_assignments.")
             self.btn_filter_album_photos.blockSignals(True)
             self.btn_filter_album_photos.setChecked(False)
             self.btn_filter_album_photos.blockSignals(False)
@@ -1866,25 +1848,6 @@ class MainWindow(QMainWindow):
             self._close_after_export = False
             QTimer.singleShot(0, self.close)
 
-    def _update_pysm_context(self) -> bool:
-        # Контракт обложек локаций хранится в структурированной переменной:
-        # sys_location_name.{photo_session}
-        if self.mode == 'location' and IS_MANAGED_RUN:
-            try:
-                location_previews = self.data_manager.get_location_covers_dict()
-                for name in ["portrait_A6", "portrait_A5", "portrait_A4"]:
-                    if name not in location_previews:
-                        location_previews[name] = ""
-                var_name = f"sys_location_name.{self.photo_session}"
-                pysm_context.set_structured(var_name, location_previews)
-                return True
-            except Exception as e:
-                self.data_manager.last_error = f"Context update error: {e}"
-                logger.error(f"Context update error: {e}")
-                return False
-        return True
-
-
     def _log_final_report(self):
         """Формирует и выводит финальный отчет перед закрытием."""
         if not IS_MANAGED_RUN or not pysm_context:
@@ -1997,6 +1960,7 @@ def get_config() -> argparse.Namespace:
         default=None,
         help="Файл *.list — источник ФИО",
     )
+    parser.add_argument("--source_photos_dir", help="Общая папка Фото с планами фотосессий")
     parser.add_argument(f"--{p}export_dir", type=str, default=None, help="Папка для экспорта фотографий с водяными знаками")
     parser.add_argument(f"--{p}win_state_var_name", type=str, default="", help="Имя переменной контекста для сохранения состояния окна")
     parser.add_argument("--all_threads", type=int, dest="all_threads", default=0, help="Количество потоков (0=авто).")
@@ -2037,6 +2001,14 @@ if __name__ == "__main__":
             raise ValueError("--all_threads не может быть отрицательным")
         num_workers = max(1, cli_config.all_threads or (os.cpu_count() or 8))
 
+        photos_dir = cli_config.source_photos_dir
+        if not photos_dir and IS_MANAGED_RUN and pysm_context:
+            base = pysm_context.get("wf_psd_path")
+            name = pysm_context.get("wf_session_name")
+            if base and name:
+                root = pysm_context.resolve_path(pysm_context.resolve_template(str(base)))
+                photos_dir = Path(root) / str(name) / "Альбом" / "Фото"
+
         window = MainWindow(
             w_dir,
             r_dir,
@@ -2047,6 +2019,7 @@ if __name__ == "__main__":
             list_file,
             w_img_dir,
             r_img_dir,
+            Path(photos_dir) if photos_dir else None,
         )
         window.show()
      

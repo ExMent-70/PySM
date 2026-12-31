@@ -217,41 +217,6 @@ def _build_records(
     return records
 
 
-def _merge_matches(
-    matches: dict[str, Any],
-    records: dict[str, PhotoRecord],
-    roster_ids: set[str],
-    issues: list[Issue],
-) -> None:
-    for key, item in matches.items():
-        if not isinstance(item, dict):
-            issues.append(Issue(
-                "error", "invalid_match", f"matches[{key}] должен быть объектом."
-            ))
-            continue
-        student_id = str(item.get("student_id") or "").strip()
-        if student_id not in roster_ids:
-            issues.append(Issue(
-                "error",
-                "unknown_student",
-                f"matches[{key}]: неизвестный {student_id!r}.",
-            ))
-            continue
-        photos = item.get("group_photos", [])
-        if not isinstance(photos, list):
-            issues.append(Issue(
-                "error",
-                "invalid_group_photos",
-                f"matches[{key}].group_photos должен быть массивом.",
-            ))
-            continue
-        for photo in photos:
-            filename = str(photo.get("filename") if isinstance(photo, dict) else "")
-            number = extract_one_photo_number(filename)
-            if number and number in records:
-                records[number].recognized_student_ids.add(student_id)
-
-
 def _merge_selection(
     selection: dict[str, Any],
     list_id: str,
@@ -309,7 +274,7 @@ def _merge_selection(
                     number, PhotoRecord(number, f"IMG_{number}.jpg", "unknown")
                 )
             record.selected_student_ids.add(student_id)
-            # A portrait may have no recognition evidence in matches. Warn only
+            # A portrait may have no recognized faces. Warn only
             # when the frame does contain identified faces but not this student.
             if (
                 record.recognized_student_ids
@@ -408,14 +373,6 @@ def build_assignments(
                 record.number,
             ))
         record.recognized_student_ids.intersection_update(roster_ids)
-    matches_path = analysis_dir / "matches_portrait_to_group.json"
-    if matches_path.is_file():
-        _merge_matches(
-            _load_object(matches_path, "matches_portrait_to_group.json"),
-            records,
-            roster_ids,
-            issues,
-        )
     selection = _load_object(analysis_dir / "photo_selection.json", "photo_selection.json")
     _merge_selection(selection, list_id, roster_ids, records, issues)
     _scan_files(source_dir, records, issues, destination=False, exclude_dirs=exclude_dirs)

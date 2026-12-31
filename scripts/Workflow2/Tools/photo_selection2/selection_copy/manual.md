@@ -152,9 +152,9 @@ portrait/CaptureOne/Cache/Proxies/IMG_270023.CR3.cop   -> CaptureOne/Cache/Proxi
    --dest_dir: {wf_psd_path}/{wf_session_name}/Альбом/Фото/{wf_photo_session}
    ```
 
-3. Запустите `selection_assignments` с теми же папками и создайте план вёрстки.
+3. Запустите `selection_assignments` с теми же `analysis_dir` и `dest_dir` и создайте план вёрстки.
 
-Для финального копирования и плана должны совпадать также `exclude_dirs`.
+Подпапки `.thumbnails` всегда исключаются из поиска исходных и целевых файлов независимо от `exclude_dirs`.
 Пример списка класса: `{wf_psd_path}/{wf_session_name}/{wf_session_name}.list`.
 Папка анализа: `{wf_session_path}/{wf_session_name}/Output/Analysis_{wf_photo_session}`.
 

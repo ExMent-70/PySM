@@ -96,11 +96,6 @@ class EditorStrategy(ABC):
     def show_face_details_panel(self) -> bool:
         return True
 
-    def get_preview_image(self, cluster_id: str, faces: List[Face], records: Dict[str, ImageRecord]) -> Optional[str]:
-        if faces:
-            return faces[0].filename
-        return None
-
     def get_name_prefix(self, cluster_id: str) -> str:
         return ""
         

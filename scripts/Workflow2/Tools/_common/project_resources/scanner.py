@@ -115,7 +115,8 @@ def _count_album_assets_recursive(
                     if not item.is_file():
                         continue
                 elif item.is_dir():
-                    pending.append(item)
+                    if item.name.casefold() != ".thumbnails":
+                        pending.append(item)
                     continue
                 elif not item.is_file():
                     continue
@@ -167,7 +168,10 @@ def _album_photo_folders(
 ) -> tuple[AlbumPhotoFolderSnapshot, ...]:
     """Collect layout folders and recursively verify their XMP sidecars."""
 
-    folders = _subfolders(session_path, warnings)
+    folders = tuple(
+        folder for folder in _subfolders(session_path, warnings)
+        if folder.name.casefold() != ".thumbnails"
+    )
     if not folders and _safe_is_dir(session_path, warnings):
         folders = (session_path,)
     snapshots: list[AlbumPhotoFolderSnapshot] = []
@@ -260,17 +264,18 @@ def _processing_snapshots(
         jpg_path = analysis_path / "JPG"
         masks_path = analysis_path / "Masks" / "Cutout"
         info_faces_path = analysis_path / "info_faces.json"
-        matches_path = analysis_path / "matches_portrait_to_group.json"
         errors_path = analysis_path / "error_matches.json"
         html_report_path = analysis_path / "face_clustering_report.html"
         photo_selection_path = analysis_path / "photo_selection.json"
-        photo_assignments_path = analysis_path / "photo_assignments.json"
         flags = _cluster_flags(context.cluster_run, name)
         raw_count, xmp_count = _count_capture_assets(capture_path, warnings)
         album_session_path = (
             context.project_path / "Альбом" / "Фото" / name
             if context.project_path is not None
             else None
+        )
+        photo_assignments_path = (
+            album_session_path / "photo_assignments.json" if album_session_path else None
         )
         snapshots.append(
             ProcessingSessionSnapshot(
@@ -290,8 +295,6 @@ def _processing_snapshots(
                 cluster_matches=flags.get("matches", False),
                 info_faces_path=info_faces_path,
                 info_faces_exists=_safe_is_file(info_faces_path, warnings),
-                matches_path=matches_path,
-                matches_exists=_safe_is_file(matches_path, warnings),
                 errors_path=errors_path,
                 errors_exists=_safe_is_file(errors_path, warnings),
                 html_report_path=html_report_path,
@@ -301,7 +304,7 @@ def _processing_snapshots(
                 photo_assignments_path=photo_assignments_path,
                 photo_assignments_exists=_safe_is_file(
                     photo_assignments_path, warnings
-                ),
+                ) if photo_assignments_path else False,
                 album_session_path=album_session_path,
                 album_session_exists=(
                     _safe_is_dir(album_session_path, warnings)
@@ -357,9 +360,7 @@ def _analysis_snapshots(
                 jpg_path=item / "JPG",
                 masks_path=item / "Masks" / "Cutout",
                 photo_selection_path=item / "photo_selection.json",
-                photo_assignments_path=item / "photo_assignments.json",
                 info_faces_path=item / "info_faces.json",
-                matches_path=item / "matches_portrait_to_group.json",
                 errors_path=item / "error_matches.json",
                 html_report_path=item / "face_clustering_report.html",
                 capture_path=capture_path,

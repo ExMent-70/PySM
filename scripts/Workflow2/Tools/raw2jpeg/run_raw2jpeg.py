@@ -1,3 +1,5 @@
+"""Пакетный экспорт RAW, PSD/PSB и JPG/JPEG в отдельную папку для анализа."""
+
 # --- Блок 1: Импорты стандартных и сторонних библиотек ---
 # ==============================================================================
 import argparse
@@ -14,7 +16,6 @@ try:
     import numpy as np
     import rawpy
     from PIL import Image, ImageOps
-    from psd_tools import PSDImage
 except ImportError as e:
     print(f"Критическая ошибка: Необходимая библиотека не найдена. {e}", file=sys.stderr)
     print("Пожалуйста, установите зависимости: pip install numpy rawpy Pillow psd-tools", file=sys.stderr)
@@ -24,7 +25,7 @@ except ImportError as e:
 # ==============================================================================
 try:
     current_script_path = Path(__file__).resolve()
-    project_root = current_script_path.parent.parent.parent
+    project_root = current_script_path.parents[4]
     if str(project_root) not in sys.path:
         sys.path.insert(0, str(project_root))
 
@@ -48,6 +49,7 @@ except ImportError:
 # ==============================================================================
 RAW_EXTENSIONS = {".arw", ".cr2", ".cr3", ".nef", ".dng"}
 PSD_EXTENSIONS = {".psd", ".psb"}
+JPEG_EXTENSIONS = {".jpg", ".jpeg"}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -55,10 +57,6 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
-
-# Подавление спама ("Unknown image resource...") от библиотеки psd_tools
-logging.getLogger("psd_tools").setLevel(logging.ERROR)
-
 
 # --- Блок 4: Конфигурация ---
 # ==============================================================================
@@ -68,7 +66,8 @@ def str2bool(value: str) -> bool:
 
 
 def get_config() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Конвертация RAW/PSD файлов в JPEG.")
+    """Возвращает параметры экспорта из командной строки и контекста PySM."""
+    parser = argparse.ArgumentParser(description="Экспорт RAW, PSD/PSB и JPG/JPEG в JPEG.")
     
     parser.add_argument(
         "--all_threads", 
@@ -80,21 +79,21 @@ def get_config() -> argparse.Namespace:
         "--input_dir", 
         type=str, 
         required=True, 
-        help="Путь к исходной директории с файлами RAW/PSD."
+        help="Путь к исходной директории с файлами RAW, PSD/PSB или JPG/JPEG."
     )
     parser.add_argument(
         "--output_dir", 
         type=str, 
         required=True, 
-        help="Путь к директории для сохранения итоговых JPEG."
+        help="Папка для сохранения JPEG. Должна отличаться от исходной."
     )
     parser.add_argument(
         "--a_r2j_image_type", 
         type=str, 
         dest="a_r2j_image_type", 
         default="raw",
-        choices=["raw", "psd", "all"], 
-        help="Тип файлов для обработки."
+        choices=["raw", "psd", "jpg", "all"],
+        help="Тип исходников: raw, psd (PSD/PSB), jpg (JPG/JPEG) или all (все три группы)."
     )
     parser.add_argument(
         "--a_r2j_preview_size", 
@@ -180,12 +179,17 @@ class RawExtractor:
 class PsdExtractor:
     """Извлекает изображения из PSD/PSB файлов."""
     def extract(self, source_path: Path) -> Optional[Image.Image]:
-        with source_path.open('rb') as f:
-            psd = PSDImage.open(f)
-            pil_image = psd.topil()
-            if pil_image and pil_image.mode != 'RGB':
-                pil_image = pil_image.convert('RGB')
-            return pil_image
+        from pysm_lib.psd_decoder import decode_psd
+
+        return decode_psd(source_path, export_rgb=True)
+
+
+class JpegExtractor:
+    """Читает полный JPEG с учётом ориентации камеры, не изменяя оригинал."""
+
+    def extract(self, source_path: Path) -> Image.Image:
+        with Image.open(source_path, formats=("JPEG",)) as image:
+            return ImageOps.exif_transpose(image)
 
 
 # --- Блок 6: Класс ImageExporter ---
@@ -211,6 +215,8 @@ class ImageExporter:
             self.extractors[ext] = RawExtractor()
         for ext in PSD_EXTENSIONS:
             self.extractors[ext] = PsdExtractor()
+        for ext in JPEG_EXTENSIONS:
+            self.extractors[ext] = JpegExtractor()
 
     def export_file(
         self, 
@@ -309,7 +315,7 @@ class ImageExporter:
 def get_files_to_process(input_dir: Path, allowed_exts: set, recursive: bool) -> list:
     """Собирает список файлов для обработки на основе заданных параметров."""
     iterator = input_dir.rglob('*') if recursive else input_dir.iterdir()
-    return[f for f in iterator if f.is_file() and f.suffix.lower() in allowed_exts]
+    return [f for f in iterator if f.is_file() and f.suffix.lower() in allowed_exts]
 
 def build_ui_report(input_dir: Path, output_dir: Path) -> None:
     """Формирует и выводит HTML-отчет для графического интерфейса PySM."""
@@ -317,7 +323,7 @@ def build_ui_report(input_dir: Path, output_dir: Path) -> None:
         return
     
     tv_builder = StandardTreeBuilder(icon_size=28)
-    root_node_input = ResourceNode("Исходная<br>папка", input_dir, "folder", "Папка с исходными RAW/PSD файлами")
+    root_node_input = ResourceNode("Исходная<br>папка", input_dir, "folder", "Исходные RAW, PSD/PSB и JPG/JPEG")
     root_node_output = ResourceNode("Целевая<br>папка", output_dir, "folder", "Папка с конвертированными JPG-файлами")
     tv_builder.add_section("<br>Рабочие папки и файлы",[root_node_input, root_node_output])
     pysm_context.log_html(tv_builder.get_html())
@@ -326,16 +332,20 @@ def build_ui_report(input_dir: Path, output_dir: Path) -> None:
 # --- Блок 8: Выполнение скрипта (Оркестратор) ---
 # ==============================================================================
 def main():
-    logger.info("<b>ЭКСПОРТ RAW/PSD В JPEG</b><br>")
+    """Проверяет папки, запускает параллельный экспорт и выводит сводку."""
+    logger.info("<b>ЭКСПОРТ RAW, PSD/PSB И JPG/JPEG В JPEG</b><br>")
 
     # 1. Получение конфигурации
     config = get_config()
-    input_dir = Path(config.input_dir)
-    output_dir = Path(config.output_dir)
+    input_dir = Path(config.input_dir).resolve()
+    output_dir = Path(config.output_dir).resolve()
 
     # 2. Валидация путей
     if not input_dir.is_dir():
         logger.critical(f"Ошибка: Исходная папка не найдена или не является директорией: {input_dir}")
+        sys.exit(1)
+    if input_dir == output_dir:
+        logger.critical("Ошибка: исходная и целевая папки должны быть разными.")
         sys.exit(1)
     
     try:
@@ -350,8 +360,12 @@ def main():
         allowed_extensions.update(RAW_EXTENSIONS)
     if config.a_r2j_image_type in ["psd", "all"]:
         allowed_extensions.update(PSD_EXTENSIONS)
-    
+    if config.a_r2j_image_type in ["jpg", "all"]:
+        allowed_extensions.update(JPEG_EXTENSIONS)
+
     files_to_process = get_files_to_process(input_dir, allowed_extensions, config.recursive_read)
+    if config.recursive_read and input_dir in output_dir.parents:
+        files_to_process = [path for path in files_to_process if output_dir not in path.parents]
 
     if not files_to_process:
         logger.info("Не найдено файлов для обработки с указанными расширениями. Завершение работы.")

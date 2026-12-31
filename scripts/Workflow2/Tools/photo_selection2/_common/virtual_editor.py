@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
 )
 from pysm_lib.pysm_icons import icons
 
-from . import window_base
 from .virtual_locations import virtual_name
 
 
@@ -78,8 +77,6 @@ class VirtualEditorMixin:
         self._confirmed_stale = ()
         self._close_on_save = False
         self._retry_save = False
-        self._context_notice = ""
-        self._pending_context_names = set()
         self._discarded = False
         self.editor = QWidget()
         actions = QHBoxLayout(self.editor)
@@ -147,7 +144,7 @@ class VirtualEditorMixin:
             return
         student, _, number = key
         record = result.records[number]
-        preview = self._find_preview_jpg(number)
+        preview = self._find_preview(number)
         self.placement.show_photo(
             self.roster.by_id[student],
             preview.name if preview else Path(record.analysis_filename).name,
@@ -267,39 +264,3 @@ class VirtualEditorMixin:
             reason = "кадр больше не назначен" if person else "ученика нет в списке"
             lines.append(f"{who} · {number} · {name} — {reason}")
         return "\n".join(lines)
-
-    def _sync_locations(self, result, previous) -> bool:
-        """Merge only this session's virtual keys, preserving covers and other sessions."""
-        self._pending_context_names.update(previous)
-        context = window_base.pysm_context
-        if not window_base.IS_MANAGED_RUN or not context or not context.is_managed:
-            self._context_notice = "Контекст PySM недоступен. Источники Каталогизатора не обновлены."
-            return True
-        self._show_worker_stage("Обновление контекста PySM…")
-        path = f"sys_location_name.{self.config.photo_session}"
-        try:
-            existing = context.get_structured(path, {})
-            if not isinstance(existing, dict):
-                raise ValueError(f"Некорректное значение {path}")
-            updated = existing.copy()
-            real = {name.casefold() for name in result.real_names}
-            for old in self._pending_context_names.difference(result.virtual.names):
-                if old.casefold() not in real:
-                    updated.pop(old, None)
-            covers = self._virtual_covers(result)
-            updated.update(covers)
-            if updated != existing or getattr(context, "_is_dirty", False) is True:
-                context.set_structured(path, updated, commit=True)
-                if context.get_structured(path) != updated or getattr(context, "_is_dirty", False) is True:
-                    raise ValueError(f"Не удалось записать {path}")
-            self._pending_context_names.clear()
-            self._context_notice = "Источники Каталогизатора синхронизированы."
-            missing = [name for name, filename in covers.items() if not filename]
-            if missing:
-                self._context_notice += " Без миниатюры в Каталогизаторе: " + ", ".join(missing) + "."
-            return True
-        except Exception as error:
-            self._context_notice = f"План записан. Контекст PySM не обновлён: {error}"
-            QMessageBox.warning(self, "Источники Каталогизатора",
-                                self._context_notice + "\nДля повтора нажмите «Создать план вёрстки».")
-            return False

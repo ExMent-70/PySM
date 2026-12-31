@@ -269,18 +269,26 @@ class MatchesBundleTests(unittest.TestCase):
                 ),
             }
 
+            legacy = root / "matches_portrait_to_group.json"
+            legacy.write_bytes(b"old report")
             self.assertTrue(manager.save_data(), manager.last_error)
 
             main_data = json.loads(manager.info_json_path.read_text(encoding="utf-8"))
-            matches = json.loads(
-                (root / "matches_portrait_to_group.json").read_text(encoding="utf-8")
-            )
+            self.assertEqual(legacy.read_bytes(), b"old report")
             errors = json.loads(
                 (root / "error_matches.json").read_text(encoding="utf-8")
             )
-            self.assertIn("group.jpg", main_data)
-            self.assertEqual(matches["0"]["group_photos"][0]["filename"], "group.jpg")
+            saved_face = main_data["group.jpg"]["faces"][0]
+            self.assertEqual(saved_face["matched_portrait_cluster_label"], 0)
+            self.assertEqual(saved_face["student_id"], "A7K3-S001")
             self.assertEqual(errors["total"], 0)
+
+            matched_face.extra_data["match_distance"] = "invalid"
+            self.assertFalse(manager.save_data())
+            self.assertIn("match_distance", manager.last_error)
+            self.assertEqual(json.loads(manager.info_json_path.read_text(encoding="utf-8")), main_data)
+            self.assertEqual(json.loads((root / "error_matches.json").read_text(encoding="utf-8")), errors)
+            self.assertEqual(legacy.read_bytes(), b"old report")
 
 
 if __name__ == "__main__":

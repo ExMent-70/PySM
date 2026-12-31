@@ -547,7 +547,7 @@ class GuiTests(unittest.TestCase):
             self.assertTrue(manager.save_data(), manager.last_error)
             saved = json.loads(manager.info_json_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["photo.jpg"]["faces"][0]["student_id"], "A7K3-S001")
-            self.assertTrue((root / "matches_portrait_to_group.json").is_file())
+            self.assertFalse((root / "matches_portrait_to_group.json").exists())
             self.assertTrue((root / "error_matches.json").is_file())
             w.close()
 
@@ -674,7 +674,7 @@ class GuiTests(unittest.TestCase):
     def test_new_cluster_is_created_only_for_faces_selected_after_search(self):
         cases = ("accept_all", "omit_source", "cancel_review", "cancel_search",
                  "empty_selection", "no_hits", "no_candidates")
-        files = ("info_faces.json", "matches_portrait_to_group.json", "error_matches.json")
+        files = ("info_faces.json", "error_matches.json")
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -756,15 +756,14 @@ class GuiTests(unittest.TestCase):
                     continue
                 w._refresh_left_panel.assert_called_once_with()
                 self.assertTrue(manager.save_data(), manager.last_error)
-                main, matches, errors = [json.loads((root / name).read_text(encoding="utf-8")) for name in files]
+                main, errors = [json.loads((root / name).read_text(encoding="utf-8")) for name in files]
                 assigned = {(name, index) for name, image_record in main.items()
                             for index, face in enumerate(image_record["faces"])
                             if face.get("manual_person_cluster") and face.get("student_id") == student.student_id}
                 self.assertEqual(assigned, expected)
-                self.assertEqual(set(matches), {"0"})
-                self.assertEqual(matches["0"]["student_id"], student.student_id)
-                self.assertEqual({entry["filename"] for entry in matches["0"]["group_photos"]},
-                                 {name for name, _ in expected})
+                self.assertFalse((root / "matches_portrait_to_group.json").exists())
+                for name, index in expected:
+                    self.assertEqual(main[name]["faces"][index]["matched_portrait_cluster_label"], 0)
                 self.assertEqual({(entry["filename"], face["face_index"]) for entry in errors["unmatched_files"]
                                   for face in entry["faces"]},
                                  {(name, pos) for name, faces in photos.items()
@@ -857,7 +856,7 @@ class GuiTests(unittest.TestCase):
 
     def test_drop_batch_applies_only_after_search_and_confirmation(self):
         cases = ("no_candidates", "no_hits", "cancel_search", "cancel_review", "candidate_only", "assign_all")
-        outputs = ("info_faces.json", "matches_portrait_to_group.json", "error_matches.json")
+        outputs = ("info_faces.json", "error_matches.json")
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -926,9 +925,9 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual({name: (root / name).read_bytes() for name in outputs}, before)
                 if expected:
                     self.assertTrue(manager.save_data(), manager.last_error)
-                    main, matches, errors = [json.loads((root / name).read_text(encoding="utf-8")) for name in outputs]
+                    main, errors = [json.loads((root / name).read_text(encoding="utf-8")) for name in outputs]
                     self.assertEqual([name for name in photos if main[name]["faces"][0]["student_id"]], expected)
-                    self.assertEqual([item["filename"] for item in matches["0"]["group_photos"]], expected)
+                    self.assertFalse((root / "matches_portrait_to_group.json").exists())
                     self.assertEqual([item["filename"] for item in errors["unmatched_files"]], unmatched)
                     reloaded = ClusterDataManager(root, mode="matches", student_list_file=manager.student_roster.path)
                     self.assertEqual(reloaded.load_data(), (True, ""))

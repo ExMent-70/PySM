@@ -2,7 +2,7 @@
   "description": "Копирование/перемещение выбранных фотографий: плоское размещение по умолчанию или сохранение текущей раскладки по локациям.",
   "category": "Редакторы",
   "author": "Андрей Пугачев | t.me/pugachev_fotodeti03",
-  "version": "2.2026.10.24",
+  "version": "2.2026.12.29",
   "command_line_args_meta": {
     "analysis_dir": {
       "type": "dir_path",

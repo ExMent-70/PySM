@@ -2,10 +2,48 @@
 
 import hashlib
 import json
+from math import isfinite
 from pathlib import Path
 
 
 CANDIDATE_KEY = "nearest_portrait_candidate"
+
+
+def _valid_distance(value: object) -> bool:
+    """Ноль — измерение; bool, отрицательные и нечисловые значения им не являются."""
+    if type(value) not in (float, int) or value < 0:
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+def current_portrait_candidate(face: dict, revision: str | None) -> dict | None:
+    """Для рекомендации допустима только подсказка проверенной версии."""
+    candidate = face.get(CANDIDATE_KEY)
+    if (revision and isinstance(candidate, dict)
+            and candidate.get("input_revision") == revision
+            and type(candidate.get("cluster_label")) is int
+            and isinstance(candidate.get("student_id"), str)
+            and _valid_distance(candidate.get("distance"))):
+        return candidate
+    return None
+
+
+def get_report_match_distance(face: dict, revision: str | None = None) -> float:
+    """Последняя известная дистанция для error_matches.json, не для назначения."""
+    current = current_portrait_candidate(face, revision)
+    if current is not None:
+        return round(float(current["distance"]), 4)
+
+    # Снятие назначения удаляет match_distance, но сохраняет измерение.
+    saved = face.get(CANDIDATE_KEY)
+    historical = saved.get("distance") if isinstance(saved, dict) else None
+    for distance in (face.get("match_distance"), historical):
+        if _valid_distance(distance):
+            return round(float(distance), 4)
+    return -1.0
 
 
 def is_group_photo(info: dict) -> bool:

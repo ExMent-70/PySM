@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+from functools import partial
 import logging
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 import jinja2
 
 from report_data import (
-    load_optional_json,
+    is_portrait,
     load_required_json,
     prepare_matches,
     prepare_portrait_clusters,
@@ -39,6 +40,7 @@ except ImportError:
 
 logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
 logger = logging.getLogger(__name__)
+THUMBNAIL_SIZE = 150
 
 
 class ReportGenerator:
@@ -71,29 +73,25 @@ class ReportGenerator:
         except (IndexError, OSError):
             return None
 
-    def _get_rel_path_to_file(self, filename: str, is_reference: bool) -> str:
+    def _relative_path(self, final_path: Path) -> str:
         """Вычисляет путь к изображению относительно папки отчёта."""
 
-        search_roots: list[Path] = []
-        if is_reference:
-            search_roots.append(self.ref_images_dir)
-        else:
-            if self.sorted_dir:
-                found_in_sorted = next(self.sorted_dir.rglob(filename), None)
-                if found_in_sorted:
-                    search_roots.append(found_in_sorted.parent)
-            search_roots.append(self.target_images_dir)
-
-        final_path = next(
-            (root / filename for root in search_roots if (root / filename).exists()),
-            (self.ref_images_dir if is_reference else self.target_images_dir) / filename,
-        )
         try:
             return Path(os.path.relpath(final_path, self.target_dir)).as_posix()
         except ValueError:
             return final_path.as_posix()
 
-    def _extract_face_info(self, filename: str, face: dict[str, Any]) -> dict[str, Any]:
+    def _group_path(self, filename: str) -> str:
+        """Для групповых фото предпочитает отсортированную копию текущей съёмки."""
+        if self.sorted_dir:
+            found = next(self.sorted_dir.rglob(filename), None)
+            if found:
+                return self._relative_path(found)
+        return self._relative_path(self.target_images_dir / filename)
+
+    def _extract_face_info(
+        self, images_dir: Path, filename: str, face: dict[str, Any]
+    ) -> dict[str, Any]:
         """Извлекает из портретного лица только данные, нужные шаблону."""
 
         keypoints = face.get("keypoint_analysis", {})
@@ -109,7 +107,7 @@ class ReportGenerator:
 
         return {
             "filename": filename,
-            "rel_path": self._get_rel_path_to_file(filename, is_reference=True),
+            "rel_path": self._relative_path(images_dir / filename),
             "det_score": f"{face.get('det_score', 0.0):.2f}",
             "gender_onnx": face.get("gender_faceonnx"),
             "age_onnx": face.get("age_faceonnx"),
@@ -121,37 +119,44 @@ class ReportGenerator:
     def _prepare_data(self) -> dict[str, Any]:
         logger.info("<br>Подготовка данных...")
         ref_data = load_required_json(self.ref_dir / "info_faces.json")
-        target_data = load_required_json(self.target_dir / "info_faces.json")
-        matches_data = load_optional_json(
-            self.target_dir / "matches_portrait_to_group.json"
+        target_data = (
+            ref_data if self.target_dir == self.ref_dir
+            else load_required_json(self.target_dir / "info_faces.json")
         )
 
         portrait_clusters, used_students = prepare_portrait_clusters(
-            ref_data, self.roster, self._extract_face_info
+            ref_data, self.roster, partial(self._extract_face_info, self.ref_images_dir)
         )
+        if self.target_dir != self.ref_dir:
+            portrait_clusters, used_students = prepare_portrait_clusters(
+                target_data, self.roster, partial(self._extract_face_info, self.target_images_dir),
+                reference_clusters=portrait_clusters,
+            )
         matches = prepare_matches(
-            matches_data,
             target_data,
             portrait_clusters,
             self.roster,
-            lambda filename: self._get_rel_path_to_file(filename, is_reference=False),
+            self._group_path,
         )
 
-        total_portraits = sum(
-            1
-            for photo in ref_data.values()
-            if isinstance(photo, dict) and photo.get("face_count") == 1
+        portrait_count = sum(
+            cluster["cluster_label"] >= 0 for cluster in portrait_clusters.values()
         )
-        total_groups = sum(
-            1
-            for photo in target_data.values()
-            if isinstance(photo, dict) and photo.get("face_count") != 1
-        )
+        manual = {key: match for key, match in matches.items() if match["manual_cluster"]}
+        used_students.update(match["student_id"] for match in manual.values())
+        previews = {}
+        if manual:
+            from _lib.manual_previews import build_manual_previews
+
+            previews = build_manual_previews(
+                manual, target_data, self.target_dir, self.sorted_dir, THUMBNAIL_SIZE
+            )
         summary = {
-            "total_portraits": total_portraits,
-            "total_group_photos": total_groups,
-            "total_clusters": len(portrait_clusters)
-            - (1 if "-1" in portrait_clusters else 0),
+            "total_portraits": sum(len(c["files"]) for c in portrait_clusters.values()),
+            "total_group_photos": sum(not is_portrait(photo) for photo in target_data.values()),
+            "portrait_cluster_count": portrait_count,
+            "manual_cluster_count": len(manual),
+            "total_clusters": portrait_count + len(manual),
             "noise_count": len(portrait_clusters.get("-1", {}).get("files", [])),
             "total_matches": len(matches),
             "identified_students": len(used_students),
@@ -165,7 +170,8 @@ class ReportGenerator:
             "summary": summary,
             "portrait_clusters": portrait_clusters,
             "matches": matches,
-            "thumbnail_size": 150,
+            "manual_previews": previews,
+            "thumbnail_size": THUMBNAIL_SIZE,
             "is_cross_session": self.target_dir != self.ref_dir,
         }
 

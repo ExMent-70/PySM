@@ -39,10 +39,6 @@ class ClusterDataManager:
         # Список новых пустых кластеров (созданных кнопкой "Создать кластер")
         self.newly_created_clusters: List[Dict] = list()
         
-        # Ручные обложки для локаций (legacy/context support)
-        self.manual_covers: Dict[str, str] = dict()
-        self._has_unsaved_covers = False
-
         try:
             self.strategy = get_strategy(mode)
             logger.info(f"<b>РЕЖИМ РАБОТЫ: {self.strategy.mode_name.upper()}</b>")
@@ -99,8 +95,6 @@ class ClusterDataManager:
             return False, f"JSON load error: {e}"
 
         self.records = parsed_records
-        self.manual_covers.clear()
-        self._has_unsaved_covers = False
 
         if self.strategy.mode_name == 'matches':
             reference_data = data
@@ -398,7 +392,6 @@ class ClusterDataManager:
 
     def has_changes(self) -> bool:
         if self.newly_created_clusters: return True
-        if self._has_unsaved_covers: return True
         return any(rec.is_changed for rec in self.records.values())
 
     # --- Saving Logic ---
@@ -616,57 +609,6 @@ class ClusterDataManager:
                 return False
             return self._standard_json_save(additional_outputs)
 
-    def mark_location_covers_saved(self) -> None:
-        self._has_unsaved_covers = False
-
-    # --- Legacy Wrappers & Clean APIs ---
-
-    def ingest_location_covers(self, context_covers: Dict[str, str]):
-        if not context_covers: return
-        name_to_id = dict()
-        for record in self.records.values():
-            if record.location_cluster is not None and record.location_name:
-                name_to_id[record.location_name] = str(record.location_cluster)
-        
-        for loc_name, filename in context_covers.items():
-            if loc_name in name_to_id:
-                cid = name_to_id[loc_name]
-                if filename in self.records:
-                    self.manual_covers[cid] = filename
-
-    def set_location_cover(self, cluster_id: str, filename: str):
-        if self.strategy.mode_name == 'location':
-            self.manual_covers[cluster_id] = filename
-            self._has_unsaved_covers = True
-
-    def get_representative_file(self, mode_config: Dict, cluster_id: str) -> Optional[str]:
-        if self.strategy.mode_name == 'location' and cluster_id in self.manual_covers:
-            cover = self.manual_covers[cluster_id]
-            record = self.records.get(cover)
-            if record and str(record.location_cluster) == cluster_id:
-                return cover
-            else:
-                del self.manual_covers[cluster_id]
-
-        files = self.strategy.get_files_for_cluster(cluster_id, self.records)
-        if not files: return None
-        
-        first_file = files[0]
-        faces = self.records[first_file].faces
-        return self.strategy.get_preview_image(cluster_id, faces, self.records)
-
-    def get_location_covers_dict(self) -> Dict[str, str]:
-        result = dict()
-        if self.strategy.mode_name != 'location': return result
-        clusters = self.get_clusters()
-        for cid, faces in clusters.items():
-            if not faces: continue
-            loc_name = faces[0].effective_name 
-            cover_file = self.get_representative_file(dict(), cid)
-            if cover_file and loc_name:
-                result[loc_name] = cover_file
-        return result
-    
     def assign_manual_match(self, filename: str, target_cluster_id: str, target_cluster_name: str, face_index: int):
         self.strategy.move_images(
             source_id="", 

@@ -16,7 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from _lib.data_manager import ClusterDataManager
 from _common.match_candidate import CANDIDATE_KEY, candidate_input_revision
 from _lib.data_models import Face, ImageRecord
-from _lib.strategies.matches import MatchesModeStrategy
+from _lib.strategies.matches import MatchesModeStrategy, saved_portrait_candidate
 from _lib.student_roster import load_student_roster
 
 
@@ -292,8 +292,8 @@ class DataManagerTests(unittest.TestCase):
             self.assertTrue(manager.save_data(), manager.last_error)
             saved = json.loads((working / 'info_faces.json').read_text(encoding='utf-8'))
             self.assertNotIn('reference.jpg', saved)
-            report = json.loads((working / 'matches_portrait_to_group.json').read_text(encoding='utf-8'))
-            self.assertEqual([item['filename'] for item in report['0']['group_photos']], ['group.jpg'])
+            self.assertEqual(saved['group.jpg']['faces'][0]['matched_portrait_cluster_label'], 0)
+            self.assertFalse((working / 'matches_portrait_to_group.json').exists())
 
     def test_matches_gallery_excludes_portraits_and_keeps_group_photos(self):
         strategy = MatchesModeStrategy()
@@ -309,8 +309,8 @@ class DataManagerTests(unittest.TestCase):
         records = {'portrait.jpg': portrait, 'group.jpg': group}
         self.assertEqual(strategy.get_files_for_cluster('0', records), ['group.jpg'])
         outputs = strategy.build_save_outputs(records, {'json_path': Path('info_faces.json')})
-        report = outputs[Path('matches_portrait_to_group.json')]['0']['group_photos']
-        self.assertEqual([entry['filename'] for entry in report], ['group.jpg'])
+        self.assertEqual(set(outputs), {Path('error_matches.json')})
+        self.assertEqual(outputs[Path('error_matches.json')]['total'], 0)
         strategy.move_images('0', 'error_matches', ['portrait.jpg'], records)
         self.assertEqual(portrait.faces[0].student_id, 'A7K3-S001')
 
@@ -531,15 +531,41 @@ class MatchesTests(unittest.TestCase):
             self.assertEqual(group[0]['nearest_portrait_candidate'], candidate)
             self.assertIsNone(group[0]['matched_portrait_cluster_label'])
             self.assertEqual(group[1]['matched_portrait_cluster_label'], 0)
-            matches = json.loads((root / 'matches_portrait_to_group.json').read_text(encoding='utf-8'))
+            self.assertFalse((root / 'matches_portrait_to_group.json').exists())
             errors = json.loads((root / 'error_matches.json').read_text(encoding='utf-8'))
-            self.assertEqual(matches['0']['group_photos'][0]['filename'], 'group.jpg')
             self.assertEqual(errors['unmatched_files'][0]['unmatched_count'], 1)
             self.assertEqual(errors['unmatched_files'][0]['faces'], [
                 {'face_index': 0, 'nearest_match_distance': 0.4012},
             ])
 
-    def test_error_report_uses_only_current_valid_candidates(self):
+    def test_historical_distance_after_unassignment_is_only_for_report(self):
+        candidate = {
+            'cluster_label': 0, 'student_id': 'A7K3-S001',
+            'distance': 0.38254, 'input_revision': 'old',
+        }
+        face = Face([0, 0, 10, 10], student_id='A7K3-S001', extra_data={
+            CANDIDATE_KEY: candidate.copy(), 'matched_portrait_cluster_label': 0,
+            'match_distance': 0.38254,
+        })
+        photo = record('group.jpg', face, group=True)
+        strategy = MatchesModeStrategy()
+        self.assertTrue(strategy.unassign_face(photo, 0))
+        for revision in ('new', None):
+            with self.subTest(revision=revision):
+                self.assertIsNone(saved_portrait_candidate(face, revision))
+                outputs = strategy.build_save_outputs(
+                    {'group.jpg': photo}, {'json_path': Path('info_faces.json')},
+                    candidate_revision=revision,
+                )
+                report = outputs[Path('error_matches.json')]
+                self.assertEqual(report['unmatched_files'][0]['faces'], [
+                    {'face_index': 0, 'nearest_match_distance': 0.3825},
+                ])
+                self.assertNotIn('match_distance', face.extra_data)
+                self.assertEqual(face.extra_data[CANDIDATE_KEY], candidate)
+                self.assertIsNone(face.student_id)
+
+    def test_error_report_prefers_current_candidate_over_match_distance(self):
         candidate = {
             'cluster_label': 0, 'student_id': 'A7K3-S001',
             'distance': 0.48324, 'input_revision': 'current',
@@ -563,7 +589,7 @@ class MatchesTests(unittest.TestCase):
                 errors = output[path.with_name('error_matches.json')]
                 self.assertEqual(errors['unmatched_files'][0]['faces'][0]['nearest_match_distance'], expected)
 
-    def test_reassigning_same_cluster_tracks_distance_and_saves_all_three_json(self):
+    def test_reassigning_same_cluster_tracks_distance_and_saves_both_json_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             roster = write_roster(root)
@@ -590,10 +616,10 @@ class MatchesTests(unittest.TestCase):
             self.assertFalse(reloaded.has_changes())
 
             main = json.loads((root / 'info_faces.json').read_text(encoding='utf-8'))
-            matches = json.loads((root / 'matches_portrait_to_group.json').read_text(encoding='utf-8'))
+            self.assertFalse((root / 'matches_portrait_to_group.json').exists())
             errors = json.loads((root / 'error_matches.json').read_text(encoding='utf-8'))
             self.assertNotIn('match_distance', main['group.jpg']['faces'][0])
-            self.assertEqual(matches['0']['group_photos'][0]['min_distance'], 0.0)
+            self.assertEqual(main['group.jpg']['faces'][0]['student_id'], 'A7K3-S001')
             self.assertEqual(errors['total'], 0)
             self.assertEqual(errors['unmatched_files'], [])
 
@@ -743,7 +769,7 @@ class MatchesTests(unittest.TestCase):
         self.assertIsNone(group_face.student_id)
         self.assertIsNone(group_face.extra_data["matched_portrait_cluster_label"])
 
-    def test_report_uses_student_id_and_rounds_distances(self):
+    def test_error_report_excludes_matched_faces_and_rounds_distances(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             roster = load_student_roster(write_roster(root))
@@ -758,15 +784,22 @@ class MatchesTests(unittest.TestCase):
             records = {
                 "portrait.jpg": record("portrait.jpg", portrait),
                 "group.jpg": record("group.jpg", matched, group=True),
+                "unknown.jpg": record("unknown.jpg", Face([0, 0, 1, 1], extra_data={
+                    "match_distance": 0.789123,
+                }), group=True),
             }
             outputs = strategy.build_save_outputs(
                 records,
                 {"json_path": root / "info_faces.json"},
             )
-            report = outputs[root / "matches_portrait_to_group.json"]
-            self.assertEqual(report["0"]["student_id"], "A7K3-S001")
-            self.assertNotIn("child_name", report["0"])
-            self.assertEqual(report["0"]["group_photos"][0]["min_distance"], 0.1573)
+            self.assertEqual(set(outputs), {root / "error_matches.json"})
+            report = outputs[root / "error_matches.json"]
+            self.assertEqual(report["total"], 1)
+            self.assertEqual(report["unmatched_files"], [{
+                "filename": "unknown.jpg",
+                "unmatched_count": 1,
+                "faces": [{"face_index": 0, "nearest_match_distance": 0.7891}],
+            }])
 
 
 if __name__ == "__main__":

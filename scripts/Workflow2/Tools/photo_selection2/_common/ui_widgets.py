@@ -5,17 +5,17 @@ from __future__ import annotations
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
+from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QPixmap, QTextOption
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout,
-    QFrame, QLabel, QPlainTextEdit, QScrollArea, QTextBrowser, QVBoxLayout, QWidget,
+    QFrame, QSizePolicy, QLabel, QPlainTextEdit, QScrollArea, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from pysm_lib.pysm_image_cache import (
     AsyncImageLoader,
     AsyncImageResult,
-    ImageRequest,
+    AlbumPreviewCache,
 )
 
 from pysm_lib.pysm_report_api import DashboardBuilder
@@ -39,33 +39,30 @@ class AnswerCheckBox(QCheckBox):
 class ImagePreviewLabel(QLabel):
     """Theme-friendly preview backed by the shared asynchronous image API."""
 
-    RESIZE_DEBOUNCE_MS = 80
-
-    def __init__(self, image_loader: AsyncImageLoader, parent=None):
+    def __init__(self, image_loader: AsyncImageLoader, cache: AlbumPreviewCache, parent=None):
         super().__init__(parent)
         self._image_loader = image_loader
         self._channel = ("photo-selection-preview", id(self))
         self._request_id: int | None = None
         self.image_path: Path | None = None
-        self._resize_timer = QTimer(self)
-        self._resize_timer.setSingleShot(True)
-        self._resize_timer.timeout.connect(self._request_current_image)
+        self._cache = cache
+        self._original = QPixmap()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self._image_loader.imageReady.connect(self._on_image_ready)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setMinimumHeight(220)
         self.setWordWrap(True)
-        self.setText("Выберите строку фотографии для предпросмотра JPG")
+        self.setText("Выберите строку фотографии для предпросмотра")
 
     def show_image(self, path: Path) -> None:
-        """Schedule a non-blocking preview request for ``path``."""
-
+        """Schedule a non-blocking preview request."""
+        self.cancel_requests()
         self.image_path = Path(path)
         self.clear()
         self.setText("Загрузка…")
         self.setToolTip(str(self.image_path))
-        self._resize_timer.stop()
-        self._request_current_image()
+        self._request_id = self._cache.submit(self._image_loader, self.image_path, self._channel)
 
     def show_message(self, text: str) -> None:
         self.cancel_requests()
@@ -75,39 +72,23 @@ class ImagePreviewLabel(QLabel):
         self.setToolTip("")
 
     def cancel_requests(self) -> None:
-        """Prevent pending resize callbacks from submitting new work."""
-
-        self._resize_timer.stop()
+        self._original = QPixmap()
         self._image_loader.cancel(self._channel)
         self._request_id = None
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if self.image_path is not None:
-            self._resize_timer.start(self.RESIZE_DEBOUNCE_MS)
+        self._fit_preview()
 
-    @Slot()
-    def _request_current_image(self) -> None:
-        path = self.image_path
-        if path is None:
+    def _fit_preview(self) -> None:
+        """Scale the prepared image locally, never re-read PSD during a resize."""
+        size = self.contentsRect().size()
+        if self._original.isNull() or size.isEmpty():
             return
-        available = self.contentsRect().size()
-        if available.width() < 1 or available.height() < 1:
-            return
-        request = ImageRequest(
-            path,
-            (available.width(), available.height()),
-            mode="fit",
-            allow_upscale=False,
-            variant="photo_selection.preview.v1",
-        )
-        self._request_id = self._image_loader.request(
-            request,
-            channel=self._channel,
-            persist=True,
-            disk_format="JPG",
-            quality=90,
-        )
+        self.setPixmap(self._original.scaled(
+            size.boundedTo(self._original.size()), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        ))
 
     @Slot(object)
     def _on_image_ready(self, result: AsyncImageResult) -> None:
@@ -117,10 +98,11 @@ class ImagePreviewLabel(QLabel):
         if result.image.isNull():
             path = self.image_path
             name = path.name if path is not None else ""
-            self.show_message(f"Не удалось открыть JPG:\n{name}")
+            self.show_message(f"Не удалось открыть фотографию:\n{name}")
             return
         self.clear()
-        self.setPixmap(QPixmap.fromImage(result.image))
+        self._original = QPixmap.fromImage(result.image)
+        self._fit_preview()
 
 
 class SelectedNumbersDialog(QDialog):

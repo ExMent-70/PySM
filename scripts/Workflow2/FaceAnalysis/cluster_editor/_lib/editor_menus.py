@@ -295,10 +295,6 @@ class EditorMenuManager(QObject):
         if not item: return
         menu = QMenu()
         
-        if w.mode == 'location':
-            action = menu.addAction("📸 Сделать обложкой локации")
-            action.triggered.connect(lambda: self._set_cover_action(item))
-            
         if w.mode == 'cleaning':
             action_trash_face = menu.addAction("🗑️ Переместить лицо в корзину")
             action_trash_face.triggered.connect(lambda: self._trash_item_face(item))
@@ -308,14 +304,6 @@ class EditorMenuManager(QObject):
             
         if not menu.isEmpty():
             menu.exec(w.image_list_widget.mapToGlobal(pos))
-
-    def _set_cover_action(self, item):
-        w = self.window
-        fname = item.data(Qt.ItemDataRole.UserRole)["filename"]
-        cid = w.active_cluster_id
-        if not cid: return
-        w.data_manager.set_location_cover(cid, fname)
-        w._refresh_left_panel()
 
     def _trash_item_face(self, item):
         w = self.window

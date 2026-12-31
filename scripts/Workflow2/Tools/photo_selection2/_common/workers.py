@@ -39,13 +39,13 @@ class BuildRequest:
 
     student_list_file: Path
     analysis_dir: Path
-    source_dir: Path
     dest_dir: Path
-    exclude_dirs: tuple[str, ...]
     assignment_path: Path
     selection_signature: SelectionSignature
     session_name: str
     photo_session: str
+    source_dir: Path | None = None  # Only for the separate copy operation.
+    exclude_dirs: tuple[str, ...] = ()
     draft: VirtualLocations | None = None
     plan_version: str | None = None
     confirmed_stale: tuple = ()
@@ -61,7 +61,6 @@ class OperationOutcome:
     copy_summary: CopySummary | None = None
     assignment_saved: bool = False
     selection_signature: SelectionSignature = None
-    preview_by_stem: dict[str, Path] | None = None
     analysis_signature: str = ""
     plan_version: str | None = None
     stale: tuple = ()
@@ -122,10 +121,18 @@ class PhotoSelectionOperationWorker(QThread):
             self.roster,
             request.session_name, request.photo_session,
         )
+        if self.operation == "copy":
+            from .copy_core import build_copy_selection
+
+            if request.source_dir is None:
+                raise ValueError("Для копирования не указана исходная папка.")
+            return build_copy_selection(
+                analysis_dir=request.analysis_dir, source_dir=request.source_dir,
+                dest_dir=request.dest_dir, exclude_dirs=request.exclude_dirs,
+            )
         return build_assignments(
             student_list_file=request.student_list_file,
             analysis_dir=request.analysis_dir,
-            source_dir=request.source_dir,
             dest_dir=request.dest_dir,
             exclude_dirs=request.exclude_dirs,
             stage=self.stageChanged.emit,
@@ -179,30 +186,8 @@ class PhotoSelectionOperationWorker(QThread):
         return (
             self._selection_is_current()
             and self.roster_version == file_signature(self.request.student_list_file)
-            and self.matches_version == file_signature(folder / "matches_portrait_to_group.json")
             and analysis_version(folder / "info_faces.json") == self.analysis_signature
         )
-
-    def _preview_index(self) -> dict[str, Path]:
-        """Build a deterministic JPG index off the GUI thread."""
-
-        root = self.request.analysis_dir / "JPG"
-        if not root.is_dir():
-            return {}
-        result: dict[str, Path] = {}
-
-        def priority(path: Path):
-            # Only direct children can also serve as covers in idsgn_catalog.
-            return path.parent != root, str(path).casefold()
-
-        for path in root.rglob("*"):
-            if not path.is_file() or path.suffix.casefold() not in {".jpg", ".jpeg"}:
-                continue
-            key = path.stem.casefold()
-            previous = result.get(key)
-            if previous is None or priority(path) < priority(previous):
-                result[key] = path
-        return result
 
     def _outcome(
         self,
@@ -210,28 +195,19 @@ class PhotoSelectionOperationWorker(QThread):
         summary: CopySummary | None = None,
         saved: bool = False,
         *,
-        include_preview: bool = True,
+        current: bool = True,
     ) -> OperationOutcome:
-        previews = {}
-        if include_preview:
-            self.stageChanged.emit("Подготовка предпросмотра…")
-            try:
-                previews = self._preview_index()
-            except OSError:
-                # A missing preview must never turn a completed publication into a failed save.
-                pass
         return OperationOutcome(
             self.operation,
             result,
             summary,
             saved,
             self.request.selection_signature,
-            previews,
             self.analysis_signature,
             self.plan_version,
             self.stale,
             self.roster,
-            outdated=not include_preview,
+            outdated=not current,
         )
 
     def run(self) -> None:
@@ -239,7 +215,6 @@ class PhotoSelectionOperationWorker(QThread):
         try:
             self.stageChanged.emit("Проверка исходных данных…")
             self.roster_version = file_signature(self.request.student_list_file)
-            self.matches_version = file_signature(self.request.analysis_dir / "matches_portrait_to_group.json")
             self.analysis_signature = analysis_version(self.request.analysis_dir / "info_faces.json")
             result = self._build()
             if self.operation == "build" and not result.has_errors:
@@ -250,7 +225,7 @@ class PhotoSelectionOperationWorker(QThread):
             ):
                 self._restore_virtual(result)
             if not self._inputs_are_current():
-                self.completed.emit(self._outcome(result, include_preview=False))
+                self.completed.emit(self._outcome(result, current=False))
                 return
             if result.has_errors:
                 self.completed.emit(self._outcome(result))
@@ -271,7 +246,7 @@ class PhotoSelectionOperationWorker(QThread):
                     return
                 if not self._inputs_are_current():
                     self.completed.emit(
-                        self._outcome(result, summary, include_preview=False)
+                        self._outcome(result, summary, current=False)
                     )
                     return
                 self.stageChanged.emit("Повторное сканирование целевой папки…")
@@ -281,7 +256,7 @@ class PhotoSelectionOperationWorker(QThread):
             if self.operation == "build" and not result.has_errors:
                 if not self._inputs_are_current():
                     self.completed.emit(
-                        self._outcome(result, summary, include_preview=False)
+                        self._outcome(result, summary, current=False)
                     )
                     return
                 if result.virtual.conflicts(result.real_names) or (

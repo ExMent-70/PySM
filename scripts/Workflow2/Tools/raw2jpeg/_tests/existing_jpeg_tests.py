@@ -1,4 +1,4 @@
-"""Проверки обработки существующих JPEG без реальных фотографий."""
+"""Проверки экспорта и обработки существующих JPEG на временных файлах."""
 
 import importlib
 import importlib.util
@@ -40,6 +40,107 @@ class ExistingJpegTests(unittest.TestCase):
 
     def run_export(self, exporter, keep_structure=False):
         return exporter.export_file(self.raw, self.source, self.output, keep_structure)
+
+    def test_jpeg_export_applies_orientation_size_quality_and_profile(self):
+        source = self.source / "Кадр.JpEg"
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (600, 400), "blue").save(
+            source, quality=99, exif=exif, icc_profile=b"test-profile",
+        )
+        original = source.read_bytes()
+        tables = []
+        for quality in (45, 95):
+            exporter = module.ImageExporter(quality, 200)
+            status, detail = exporter.export_file(source, self.source, self.output, False)
+            self.assertEqual(status, "success", detail)
+            with Image.open(self.output / "Кадр.jpg") as image:
+                self.assertEqual(image.size, (133, 200))
+                self.assertEqual(image.getexif().get(274, 1), 1)
+                self.assertEqual(image.info["icc_profile"], b"test-profile")
+                tables.append(image.quantization[0])
+        self.assertGreater(sum(tables[0]), sum(tables[1]))
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_same_folders_are_rejected_before_scanning(self):
+        for mode in ("raw", "psd", "jpg", "all"):
+            args = [
+                "raw2jpeg", "--input_dir", str(self.source),
+                "--output_dir", str(self.source / ".." / "source"), "--a_r2j_image_type", mode,
+            ]
+            with self.subTest(mode=mode), patch.object(module, "IS_MANAGED_RUN", False), \
+                 patch.object(sys, "argv", args), patch.object(module, "get_files_to_process") as scan, \
+                 self.assertLogs(module.logger, level="ERROR") as logs, self.assertRaises(SystemExit) as result:
+                module.main()
+            self.assertEqual(result.exception.code, 1)
+            self.assertIn("папки должны быть разными", logs.output[0])
+            scan.assert_not_called()
+
+    def test_jpg_mode_with_nested_output(self):
+        self.check_nested_export("jpg")
+
+    def test_all_mode_with_nested_output(self):
+        self.check_nested_export("all")
+
+    def check_nested_export(self, mode):
+        """В каждом режиме используем отдельную папку без результатов других запусков."""
+        nested = self.source / "кадры"
+        nested.mkdir()
+        Image.new("RGB", (80, 40)).save(nested / "small.JPG")
+        Image.new("RGB", (240, 120)).save(self.source / "large.jpeg")
+        (self.source / "layer.psd").touch()
+        output = self.source / "export"
+        output.mkdir()
+        (output / "old.jpg").write_bytes(b"not an input")
+        args = [
+            "raw2jpeg", "--input_dir", str(self.source), "--output_dir", str(output),
+            "--a_r2j_image_type", mode, "--a_r2j_preview_size", "100",
+            "--recursive_read", "--keep_structure", "--all_threads", "2",
+        ]
+        with patch.object(module, "IS_MANAGED_RUN", False), \
+             patch.object(sys, "argv", args), patch.object(module, "tqdm"), \
+             patch.object(module.RawExtractor, "extract", return_value=Image.new("RGB", (4, 4))), \
+             patch.object(module.PsdExtractor, "extract", return_value=Image.new("RGB", (8, 8))):
+            module.main()
+        with Image.open(output / "кадры" / "small.jpg") as image:
+            self.assertEqual(image.size, (80, 40))
+        with Image.open(output / "large.jpg") as image:
+            self.assertEqual(image.size, (100, 50))
+        self.assertFalse((output / "export").exists())
+        self.assertEqual((output / "photo.jpg").exists(), mode == "all")
+        self.assertEqual((output / "layer.jpg").exists(), mode == "all")
+
+    def test_broken_jpeg_does_not_replace_existing_result(self):
+        source = self.source / "photo.JPEG"
+        source.write_bytes(b"broken")
+        self.jpg.write_bytes(b"existing")
+        for mode, expected in (("skip", "skipped"), ("overwrite", "error")):
+            with self.subTest(mode=mode):
+                status, _ = self.exporter(mode).export_file(source, self.source, self.output, False)
+                self.assertEqual(status, expected)
+                self.assertEqual(self.jpg.read_bytes(), b"existing")
+
+    def test_real_psd_export_keeps_profile_and_ignores_thumbnail(self):
+        from PIL import ImageCms
+        from psd_tools import PSDImage
+        from psd_tools.constants import Resource
+        from psd_tools.psd.image_resources import ImageResource
+
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        path = self.source / "photo.psd"
+        document = PSDImage.new("RGB", (400, 200), color=(255, 0, 0))
+        document.image_resources[Resource.ICC_PROFILE] = ImageResource(
+            key=Resource.ICC_PROFILE, data=profile,
+        )
+        document.save(path)
+        with patch("pysm_lib.psd_decoder._thumbnail") as thumbnail:
+            status, detail = self.exporter("overwrite").export_file(path, self.source, self.output, False)
+            self.assertEqual(status, "success", detail)
+            thumbnail.assert_not_called()
+        with Image.open(self.jpg) as image:
+            self.assertEqual(image.size, (100, 50))
+            self.assertEqual(image.info["icc_profile"], profile)
+            self.assertEqual(image.info["dpi"], (300, 300))
 
     def test_skip_preserves_existing_jpeg_without_extraction(self):
         self.jpg.write_bytes(b"existing")
@@ -111,14 +212,16 @@ class ExistingJpegTests(unittest.TestCase):
             def resolve_path(self, value):
                 return Path("C:/collection") / value
 
-        for mode in (None, "skip", "overwrite"):
-            args = ["raw2jpeg", "--input_dir", str(self.source), "--output_dir", str(self.output)]
+        for mode, image_type in ((None, "raw"), ("skip", "jpg"), ("overwrite", "all")):
+            args = ["raw2jpeg", "--input_dir", str(self.source), "--output_dir", str(self.output),
+                    "--a_r2j_image_type", image_type]
             if mode is not None:
                 args.extend(["--a_r2j_existing_file", mode])
             with self.subTest(mode=mode), patch.object(module, "IS_MANAGED_RUN", True), \
                  patch.object(context_module, "pysm_context", FakeContext()), \
                  patch.object(sys, "argv", args):
                 config = module.get_config()
+                self.assertEqual(config.a_r2j_image_type, image_type)
                 self.assertEqual(config.a_r2j_existing_file, mode or "overwrite")
                 module.ImageExporter(90, 100, config.a_r2j_existing_file)
 

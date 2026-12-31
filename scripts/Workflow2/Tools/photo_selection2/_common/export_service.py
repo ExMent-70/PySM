@@ -16,7 +16,6 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox
 from .assignment_core import (
     LAYOUT_READY_SUFFIXES,
     index_records_by_student_location,
-    is_excluded_relative_path,
 )
 from .roster import StudentRecord
 
@@ -68,7 +67,6 @@ class ExportMixin:
         locations = self._known_locations(result)
         destination = Path(self.config.dest_dir).resolve()
         csv_directory = destination
-        exclude_dirs = tuple(self._exclude_dirs())
         record_index = index_records_by_student_location(result)
         layout_paths_by_number: dict[str, list[str]] = {}
         for record in result.records.values():
@@ -85,7 +83,7 @@ class ExportMixin:
                     relative = resolved.relative_to(csv_directory)
                 except ValueError:
                     continue
-                if not is_excluded_relative_path(relative, exclude_dirs):
+                if relative.parent == Path("."):
                     layout_paths.add(str(relative))
             layout_paths_by_number[record.number] = sorted(
                 layout_paths,

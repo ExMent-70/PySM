@@ -74,18 +74,27 @@ def print_plan(plan):
     _emit(lines)
 
 
-def main(argv=None):
+def get_config(argv=None) -> argparse.Namespace:
+    """Разрешает параметры PySM, в том числе явно переданную эталонную съёмку."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session_dir", required=True, help="Папка сессии Capture One")
     parser.add_argument("--base_photo_session", default="", help="Имя базовой фотосъёмки")
     parser.add_argument("--source_photo_session", default="", help="Имя добавляемой фотосъёмки")
+    parser.add_argument("--reference_photo_session", default="", help="Имя съёмки с эталонными портретами")
     parser.add_argument("--source_action", choices=("keep", "delete"), default="keep")
     parser.add_argument("--apply", type=parse_bool, nargs="?", const=True, default=False, help="Выполнить объединение; без флага только проверка")
     parser.add_argument("--recover", type=parse_bool, nargs="?", const=True, default=False, help="Восстановить базовую съёмку до последнего объединения")
     args = ConfigResolver(parser).resolve_all() if argv is None else parser.parse_args(argv)
+    if not args.recover and (not args.base_photo_session or not args.source_photo_session):
+        parser.error("необходимо указать обе фотосъёмки")
+    return args
+
+
+def main(argv=None):
+    args = get_config(argv)
     try:
         names = ("session_dir", "base_photo_session") if args.recover else (
-            "session_dir", "base_photo_session", "source_photo_session"
+            "session_dir", "base_photo_session", "source_photo_session", "reference_photo_session"
         )
         for name in names:
             value = getattr(args, name)
@@ -99,14 +108,19 @@ def main(argv=None):
             restored = recover(Path(args.session_dir), args.base_photo_session)
             _emit([("Восстановлены операции: " + (", ".join(restored) if restored else "нет"), "success")])
             return 0
-        if not args.base_photo_session or not args.source_photo_session:
-            parser.error("необходимо указать обе фотосъёмки")
+        if args.source_action == "delete" and args.reference_photo_session.casefold() == args.source_photo_session.casefold():
+            raise MergeError("Нельзя удалить эталонную съёмку. Выберите source_action=keep.")
         _emit([
             (f"ОБЪЕДИНЕНИЕ ФОТОСЕССИЙ: {args.source_photo_session} → {args.base_photo_session}", "heading"),
             ("", ""),
             ("Начата предварительная проверка съёмок. Ход работы отображается в индикаторе прогресса.", "info"),
         ])
-        plan = make_plan(Path(args.session_dir), args.base_photo_session, args.source_photo_session)
+        if args.reference_photo_session:
+            _emit([(f"Эталонная съёмка: {args.reference_photo_session}", "info")])
+        plan = make_plan(
+            Path(args.session_dir), args.base_photo_session, args.source_photo_session,
+            args.reference_photo_session,
+        )
         print_plan(plan)
         if plan.unknown and args.source_action == "delete":
             raise MergeError("Удаление источника запрещено, пока есть неизвестные файлы")

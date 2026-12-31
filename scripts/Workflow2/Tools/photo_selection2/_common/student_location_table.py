@@ -277,13 +277,9 @@ class StudentLocationTable(QTableWidget):
                         icon_names.append("CAMERA")
                         hints.append("Фотография выбрана фотографом")
                     files = file_entries.get(record.number, [])
-                    origins = {origin for _, origin, _ in files}
-                    if any("исходник" in origin for origin in origins):
-                        icon_names.append("FOLDER")
-                        hints.append("Файл расположен в исходной папке")
-                    if any("целевая папка" in origin for origin in origins):
+                    if files:
                         icon_names.append("FOLDER_VIRTUAL")
-                        hints.append("Файл расположен в целевой папке")
+                        hints.append("Файл для вёрстки найден")
                     paths = tuple(dict.fromkeys(path for _, _, physical in files for path in physical))
                     if not paths:
                         icon_names.append("WARNING")

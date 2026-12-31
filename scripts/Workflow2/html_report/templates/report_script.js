@@ -132,12 +132,15 @@ function loadImageWithNav(index) {
     modalImg.src = imgData.rel_path;
 
     let caption = `${imgData.filename || "N/A"}\n`;
-    caption += `Пол(O): ${imgData.gender_onnx || 'N/A'}, Возраст(O): ${imgData.age_onnx || 'N/A'}\n`;
-    caption += `Эмоция: ${imgData.emotion_onnx || 'N/A'}, Глаза: ${imgData.eye_state_combined || 'N/A'}\n`;
-    caption += `Привлекательность: ${imgData.beauty_onnx || 'N/A'}`;
-    if (imgData.det_score !== undefined) caption += `, Det Score: ${imgData.det_score}`;
-    if (imgData.num_faces !== undefined) caption += `\nЛиц: ${imgData.num_faces}, Мин.Расст: ${(imgData.confidence !== undefined && imgData.confidence !== null) ? Number(imgData.confidence).toFixed(4) : 'N/A'}`;
-    
+    if (currentGroupType === 'group') {
+        caption += `Лиц: ${imgData.num_faces ?? 1} · ${imgData.assignment_text}`;
+    } else {
+        caption += `Пол(O): ${imgData.gender_onnx || 'N/A'}, Возраст(O): ${imgData.age_onnx || 'N/A'}\n`;
+        caption += `Эмоция: ${imgData.emotion_onnx || 'N/A'}, Глаза: ${imgData.eye_state_combined || 'N/A'}\n`;
+        caption += `Привлекательность: ${imgData.beauty_onnx || 'N/A'}`;
+        if (imgData.det_score !== undefined) caption += `, Det Score: ${imgData.det_score}`;
+    }
+
     captionText.textContent = caption;
     currentIndex = index;
     let showNav = currentImageList.length > 1;

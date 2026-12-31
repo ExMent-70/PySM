@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 from threading import RLock
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QImageWriter
 
+from ...psd_decoder import PSD_SUFFIXES, decode_psd, psd_size
 from .models import ImageCacheKey, ImageRequest
 from .service import ImageCache
 
 
 _LOAD_LOCKS = tuple(RLock() for _ in range(64))
+logger = logging.getLogger(__name__)
 
 
 def _load_lock(key: ImageCacheKey) -> RLock:
@@ -61,6 +64,7 @@ class QtImageCache:
         self._source_decodes = 0
         self._decode_failures = 0
         self._disk_writes = 0
+        self._disk_warning = False
 
     @staticmethod
     def key_for(request: ImageRequest) -> ImageCacheKey:
@@ -70,6 +74,11 @@ class QtImageCache:
     def source_size(source: Path, *, auto_transform: bool = True) -> tuple[int, int]:
         """Read image dimensions without decoding its pixel payload."""
 
+        if Path(source).suffix.casefold() in PSD_SUFFIXES:
+            try:
+                return psd_size(Path(source))
+            except Exception:
+                return 0, 0
         reader = QImageReader(str(source))
         reader.setAutoTransform(auto_transform)
         size = reader.size()
@@ -115,7 +124,7 @@ class QtImageCache:
         cached = self._cache.get_memory(key)
         if cached is not None and not cached.isNull():
             self._increment("memory_hits")
-            if persist and self._cache.disk.get_path(key, extension) is None:
+            if persist:
                 self._persist_image(key, cached, disk_format, quality)
             return QImage(cached)
 
@@ -123,21 +132,34 @@ class QtImageCache:
             cached = self._cache.get_memory(key)
             if cached is not None and not cached.isNull():
                 self._increment("memory_hits")
-                if persist and self._cache.disk.get_path(key, extension) is None:
+                if persist:
                     self._persist_image(key, cached, disk_format, quality)
                 return QImage(cached)
 
             if persist:
-                payload = self._cache.get_disk_bytes(key, extension)
+                try:
+                    payload = self._cache.get_disk_bytes(key, extension)
+                except OSError as exc:
+                    self._warn_disk(exc)
+                    payload = None
                 if payload is not None:
                     image = QImage.fromData(payload)
                     if not image.isNull():
                         self._cache_image(key, image)
                         self._increment("disk_hits")
                         return QImage(image)
-                    self._cache.disk.discard(key, extension)
+                    try:
+                        self._cache.disk.discard(key, extension)
+                    except OSError as exc:
+                        self._warn_disk(exc)
 
             image = self._decode_source(request)
+            if not image.isNull():
+                try:
+                    if self.key_for(request) != key:
+                        return QImage()
+                except OSError:
+                    return QImage()
             if image.isNull():
                 self._increment("decode_failures")
                 return image
@@ -146,23 +168,46 @@ class QtImageCache:
                 self._persist_image(key, image, disk_format, quality)
             return QImage(image)
 
-    def _decode_source(self, request: ImageRequest) -> QImage:
-        reader = QImageReader(str(request.source))
-        reader.setAutoTransform(request.auto_transform)
-        source_size = reader.size()
-        if not source_size.isValid():
+    def _decode_psd(self, request: ImageRequest, target_size: QSize) -> QImage:
+        """Use the composite for crops; keep Qt pixels independent of Pillow."""
+        try:
+            source_size = QSize(*psd_size(request.source))
+            size = (source_size if request.crop is not None else
+                    self._scaled_size(source_size, target_size, request))
+            preview = None if size == source_size else size.toTuple()
+            pixels = decode_psd(request.source, preview_size=preview)
+            if pixels.size != size.toTuple():
+                from PIL import Image
+                pixels = pixels.resize(size.toTuple(), Image.Resampling.LANCZOS)
+            pixels = pixels.convert("RGBA")
+            image = QImage(pixels.tobytes(), pixels.width, pixels.height,
+                           QImage.Format.Format_RGBA8888).copy()
+            self._increment("source_decodes")
+            return image
+        except Exception as exc:
+            # Match QImageReader's null-image contract for damaged documents.
+            logger.warning("Не удалось прочитать %s: %s", request.source, exc)
             return QImage()
 
+    def _decode_source(self, request: ImageRequest) -> QImage:
         target_size = QSize(*request.target_size)
-        if request.crop is None:
-            scaled_size = self._scaled_size(source_size, target_size, request)
-            if scaled_size.isValid() and scaled_size != source_size:
-                reader.setScaledSize(scaled_size)
-            image = reader.read()
-            if not image.isNull():
-                self._increment("source_decodes")
+        if request.source.suffix.casefold() in PSD_SUFFIXES:
+            image = self._decode_psd(request, target_size)
         else:
-            image = self._load_full_source(request, source_size)
+            reader = QImageReader(str(request.source))
+            reader.setAutoTransform(request.auto_transform)
+            source_size = reader.size()
+            if not source_size.isValid():
+                return QImage()
+            if request.crop is None:
+                scaled_size = self._scaled_size(source_size, target_size, request)
+                if scaled_size.isValid() and scaled_size != source_size:
+                    reader.setScaledSize(scaled_size)
+                image = reader.read()
+                if not image.isNull():
+                    self._increment("source_decodes")
+            else:
+                image = self._load_full_source(request, source_size)
         if image.isNull():
             return image
 
@@ -274,18 +319,27 @@ class QtImageCache:
         quality: int,
     ) -> None:
         extension = self._extension_for_format(disk_format)
-        existed = self._cache.disk.get_path(key, extension) is not None
         try:
+            if self._cache.disk.get_path(key, extension) is not None:
+                return
             payload = self._encode(image, disk_format, quality)
             self._cache.put_disk_bytes(
                 key,
                 payload,
                 extension,
             )
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._warn_disk(exc)
             return
-        if not existed:
-            self._increment("disk_writes")
+        self._increment("disk_writes")
+
+    def _warn_disk(self, exc: Exception) -> None:
+        with self._stats_lock:
+            if self._disk_warning:
+                return
+            self._disk_warning = True
+        logger.warning("Ошибка дискового кеша %s. Превью доступно в памяти: %s",
+                       self._cache.disk.root, exc)
 
     @staticmethod
     def _encode(image: QImage, disk_format: str, quality: int) -> bytes:

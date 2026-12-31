@@ -45,30 +45,21 @@ class LocationContextContractTests(unittest.TestCase):
         context.set.assert_not_called()
         event.accept.assert_called_once()
 
-    def test_location_context_is_saved_with_structured_dot_key(self) -> None:
-        window = MainWindow.__new__(MainWindow)
-        window.mode = "location"
-        window.photo_session = "SCHOOL"
-        window.data_manager = SimpleNamespace(
-            last_error="",
-            get_location_covers_dict=lambda: {"group_photo_01": "IMG_000001.jpg"},
+    def test_location_load_and_save_do_not_access_context(self) -> None:
+        context = mock.Mock()
+        window = SimpleNamespace(
+            mode="location", photo_session="SCHOOL", _pending_initial_cluster_id=None,
+            data_manager=SimpleNamespace(save_data=mock.Mock(return_value=True)),
+            _refresh_left_panel=mock.Mock(),
         )
-        context = SimpleNamespace(set_structured=mock.Mock(), set=mock.Mock())
+        with mock.patch.object(run_cluster_editor, "IS_MANAGED_RUN", True), \
+             mock.patch.object(run_cluster_editor, "pysm_context", context):
+            MainWindow._on_initial_data_loaded(window, True, "")
+            self.assertTrue(MainWindow._save_changes(window, silent=True))
+        window.data_manager.save_data.assert_called_once_with()
+        self.assertEqual(window._refresh_left_panel.call_count, 2)
+        self.assertEqual(context.mock_calls, [])
 
-        with mock.patch.object(run_cluster_editor, "IS_MANAGED_RUN", True):
-            with mock.patch.object(run_cluster_editor, "pysm_context", context):
-                self.assertTrue(MainWindow._update_pysm_context(window))
-
-        context.set_structured.assert_called_once_with(
-            "sys_location_name.SCHOOL",
-            {
-                "group_photo_01": "IMG_000001.jpg",
-                "portrait_A6": "",
-                "portrait_A5": "",
-                "portrait_A4": "",
-            },
-        )
-        context.set.assert_not_called()
 
 
 class FacePanelOrderTests(unittest.TestCase):

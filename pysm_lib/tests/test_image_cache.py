@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import tempfile
 import threading
-import time
 import unittest
 
 from pysm_lib.pysm_image_cache import (
@@ -181,11 +180,12 @@ class DiskImageCacheBudgetTests(unittest.TestCase):
                 for index in range(3)
             ]
 
-            cache.write_bytes(keys[0], b"a" * 10)
-            time.sleep(0.01)
-            cache.write_bytes(keys[1], b"b" * 10)
+            # Windows can give a write and the following touch the same timestamp.
+            first = cache.write_bytes(keys[0], b"a" * 10)
+            second = cache.write_bytes(keys[1], b"b" * 10)
+            os.utime(first, (1_600_000_000, 1_600_000_000))
+            os.utime(second, (1_600_000_100, 1_600_000_100))
             self.assertEqual(cache.read_bytes(keys[0]), b"a" * 10)
-            time.sleep(0.01)
             cache.write_bytes(keys[2], b"c" * 10)
 
             self.assertIsNotNone(cache.read_bytes(keys[0]))

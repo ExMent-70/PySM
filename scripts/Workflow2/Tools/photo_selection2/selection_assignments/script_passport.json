@@ -1,8 +1,8 @@
 {
-  "description": "План вёрстки и ручное распределение фотографий по персональным виртуальным кластерам для дополнительных разворотов. Проверяет готовые файлы, сохраняет назначения в photo_assignments.json версии 2 и обновляет источники Каталогизатора. Физические файлы и реальные локации остаются на месте.",
+  "description": "План вёрстки и ручное распределение фотографий по персональным виртуальным кластерам для дополнительных разворотов. Распознанных учеников определяет только по info_faces.json. Проверяет готовые файлы, сохраняет назначения в photo_assignments.json версии 2. Каталогизатор читает источники непосредственно из плана. Физические файлы и реальные локации остаются на месте.",
   "category": "Редакторы",
   "author": "Андрей Пугачев | t.me/pugachev_fotodeti03",
-  "version": "2.2026.12.19",
+  "version": "2.2026.12.30",
   "command_line_args_meta": {
     "student_list_file": {
       "type": "file_path",
@@ -12,19 +12,13 @@
     },
     "analysis_dir": {
       "type": "dir_path",
-      "description": "Папка с photo_selection.json, info_faces.json и итоговым photo_assignments.json.",
+      "description": "Папка с photo_selection.json и результатами анализа.",
       "required": true,
       "default": "{wf_session_path}/{wf_session_name}/Output/Analysis_{wf_photo_session}"
     },
-    "source_dir": {
-      "type": "dir_path",
-      "description": "Исходная папка для поиска номеров и выбора фотографа. Может быть пустой после перемещения файлов.",
-      "required": true,
-      "default": "{wf_session_path}/{wf_session_name}/Output/Analysis_{wf_photo_session}/JPG"
-    },
     "dest_dir": {
       "type": "dir_path",
-      "description": "Целевая папка, куда копируются выбранные файлы и где генератор альбома ожидает готовые JPG/JPEG/PSD.",
+      "description": "Папка фотосессии с готовыми фотографиями и планом photo_assignments.json. Приоритет превью одного номера: PSD → JPG → JPEG.",
       "required": true,
       "default": "{wf_psd_path}/{wf_session_name}/Альбом/Фото/{wf_photo_session}"
     },
@@ -39,14 +33,6 @@
       "description": "Название текущей фотосессии.",
       "required": true,
       "default": "{wf_photo_session}"
-    },
-    "exclude_dirs": {
-      "type": "list",
-      "description": "Имена подпапок, исключаемых при поиске, копировании и выводе файлов.",
-      "required": false,
-      "default": [
-        "Masks"
-      ]
     },
     "title": {
       "type": "str",

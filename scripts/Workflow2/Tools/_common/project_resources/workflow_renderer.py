@@ -365,18 +365,18 @@ def _render_photo_session(
     )
     builder.stage(
         (
-            "Идентификация отмечена выполненной, но файл совпадений не найден."
-            if session.cluster_matches and not session.matches_exists
+            "Идентификация отмечена выполненной, но файл info_faces.json не найден."
+            if session.cluster_matches and not session.info_faces_exists
             else "Идентификация лиц на групповых фотографиях выполнена."
             if session.cluster_matches
             else "Идентификация лиц на групповых фотографиях не выполнена."
         ),
         session.cluster_matches,
-        path=session.matches_path,
-        path_exists=session.matches_exists,
-        resource_caption="Совпадения портретов и групп",
+        path=session.info_faces_path,
+        path_exists=session.info_faces_exists,
+        resource_caption="Идентификация лиц на групповых фотографиях",
         resource_icon="FILE_CODE",
-        warning=session.cluster_matches and not session.matches_exists,
+        warning=session.cluster_matches and not session.info_faces_exists,
     )
     if session.errors_exists or include_missing_errors:
         builder.stage(

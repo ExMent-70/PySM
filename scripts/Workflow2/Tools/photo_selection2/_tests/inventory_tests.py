@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+CURRENT_FILE = Path(__file__).resolve()
+sys.path[:0] = [str(CURRENT_FILE.parents[5]), str(CURRENT_FILE.parents[2])]
 from photo_selection2._common import assignment_core as core
 from photo_selection2._common import destination_inventory as inventory
 from photo_selection2._common.copy_core import build_copy_selection
@@ -48,14 +49,14 @@ class FlatInventoryTests(unittest.TestCase):
 
     def build(self):
         return core.build_assignments(student_list_file=self.roster, analysis_dir=self.analysis,
-                                      source_dir=self.source, dest_dir=self.dest)
+                                      dest_dir=self.dest)
 
     def test_flat_plan_assigns_ph_to_every_recognized_person(self):
         (self.dest / "IMG_270001.psd").write_bytes(b"retouched portrait")
         (self.dest / "PH_IMG_270002.jpg").write_bytes(b"group")
         result = self.build()
         self.assertFalse(result.has_errors)
-        core.save_assignments(self.analysis / "photo_assignments.json", result)
+        core.save_assignments(self.dest / "photo_assignments.json", result)
         self.assertEqual(result.assignment_payload(), {"schema_version": 2, "list_id": "94V3", "assignments": {
             "94V3-S001": {"portrait": ["270001"], "group_photo_all": ["270002"]},
             "94V3-S002": {"group_photo_all": ["270002"]}}})
@@ -87,7 +88,7 @@ class FlatInventoryTests(unittest.TestCase):
     def test_changed_analysis_rejects_publication_and_preserves_previous_json(self):
         (self.dest / "IMG_270001.jpg").write_bytes(b"image")
         result = self.build()
-        target = self.analysis / "photo_assignments.json"
+        target = self.dest / "photo_assignments.json"
         target.write_bytes(b"previous")
         self.info["IMG_270001.jpg"]["location_name"] = "changed"
         self.write(self.info_path, self.info)
@@ -225,7 +226,7 @@ class FlatInventoryTests(unittest.TestCase):
             result = self.build()
             self.assertTrue(result.has_errors)
             with self.assertRaises(ValueError):
-                core.save_assignments(self.analysis / "photo_assignments.json", result)
+                core.save_assignments(self.dest / "photo_assignments.json", result)
             excluded = inventory.scan_destination(self.dest, self.info_path, ("LINKED",))
             self.assertFalse(excluded.issues)
             self.assertEqual(excluded.inventory, ())

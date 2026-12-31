@@ -129,6 +129,50 @@ class GuiImagePipelineTests(unittest.TestCase):
                         window.close()
                         self.app.processEvents()
 
+    def test_location_cover_follows_sorted_files_and_save_keeps_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            working = Path(tmp) / "Class" / "Output" / "Analysis_Test"
+            images = working / "JPG"
+            images.mkdir(parents=True)
+            roster = Path(tmp) / "class.list"
+            roster.write_text(json.dumps({"list_id": "A7K3", "students": [
+                {"student_id": "A7K3-S001", "surname": "Иванов", "name": "Иван"},
+            ]}), encoding="utf-8")
+            data = {}
+            for name in ("photo_000020.jpg", "photo_000010.jpg"):
+                image = QImage(64, 64, QImage.Format.Format_RGB32)
+                image.fill(QColor("steelblue"))
+                self.assertTrue(image.save(str(images / name)))
+                data[name] = {"original_shape": [64, 64], "face_count": 0, "faces": [],
+                              "location_cluster": 1, "location_name": "yard"}
+            info = working / "info_faces.json"
+            info.write_text(json.dumps(data), encoding="utf-8")
+            plan = working / "photo_assignments.json"
+            plan.write_bytes(b"{}")
+            window = MainWindow(working, None, "location", 1, "", "", roster)
+            with mock.patch.object(window, "_request_cluster_cover") as request:
+                try:
+                    window.show()
+                    self.assertTrue(_wait_until(lambda: window.data_load_thread is None and request.called))
+                    self.assertEqual(request.call_args.args[-1]["full_path"].name, "photo_000010.jpg")
+                    manager = window.data_manager
+                    manager.move_images_to_cluster({}, "2", "park", ["photo_000010.jpg"])
+                    manager.rename_cluster({}, "1", "school")
+                    self.assertTrue(manager.has_changes())
+                    request.reset_mock()
+                    self.assertTrue(window._save_changes(silent=True))
+                    self.assertFalse(manager.has_changes())
+                    covers = {call.args[1]: call.args[2]["full_path"].name for call in request.call_args_list}
+                    self.assertEqual(covers, {"1": "photo_000020.jpg", "2": "photo_000010.jpg"})
+                    saved = json.loads(info.read_bytes())
+                    self.assertEqual(saved["photo_000010.jpg"]["location_cluster"], 2)
+                    self.assertEqual(saved["photo_000010.jpg"]["location_name"], "park")
+                    self.assertEqual(saved["photo_000020.jpg"]["location_name"], "school")
+                    self.assertEqual(plan.read_bytes(), b"{}")
+                finally:
+                    window.close()
+                    self.app.processEvents()
+
     def test_restored_search_selects_visible_cluster_and_handles_no_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -305,7 +349,10 @@ class GuiImagePipelineTests(unittest.TestCase):
             (working / "photo_selection.json").write_text(json.dumps({
                 "students": {"A7K3-S001": {"selected_numbers": ["000001"]}},
             }), encoding="utf-8")
-            (working / "photo_assignments.json").write_text(json.dumps({
+            window.source_photos_dir = working.parent.parent / "Альбом" / "Фото"
+            album = window.source_photos_dir / window.photo_session
+            album.mkdir(parents=True)
+            (album / "photo_assignments.json").write_text(json.dumps({
                 "schema_version": 2, "assignments": {"A7K3-S001": {"portrait": ["000002"]}},
             }), encoding="utf-8")
             window.btn_filter_selected_photos.setChecked(True)
@@ -314,7 +361,7 @@ class GuiImagePipelineTests(unittest.TestCase):
             self.assertFalse(window.btn_filter_selected_photos.isChecked())
             self.assertTrue(_wait_until(lambda: window.image_list_widget.count() == 0))
             window.btn_filter_album_photos.setChecked(False)
-            (working / "photo_assignments.json").write_text(json.dumps({
+            (album / "photo_assignments.json").write_text(json.dumps({
                 "schema_version": 2, "assignments": {"A7K3-S001": {"portrait": ["000001"]}},
             }), encoding="utf-8")
             window.btn_filter_album_photos.setChecked(True)
@@ -393,7 +440,9 @@ class GuiImagePipelineTests(unittest.TestCase):
                     }],
                 },
             }), encoding="utf-8")
-            (second_working / "photo_assignments.json").write_text(json.dumps({
+            second_album = window.source_photos_dir / second_working.name.removeprefix("Analysis_")
+            second_album.mkdir()
+            (second_album / "photo_assignments.json").write_text(json.dumps({
                 "schema_version": 2, "assignments": {"A7K3-S001": {"portrait": ["000002"]}},
             }), encoding="utf-8")
             window.btn_filter_album_photos.setChecked(True)

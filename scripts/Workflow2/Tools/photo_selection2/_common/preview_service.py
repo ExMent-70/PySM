@@ -1,9 +1,10 @@
-"""JPG preview selection helpers for the photo selection window."""
+"""Album preview selection helpers for the photo selection window."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from scripts.Workflow2._common.layout_photo_files import is_layout_photo, variant_key
 from .assignment_core import PhotoRecord
 from .constants import ITEM_NUMBER_ROLE, ITEM_STUDENT_ROLE, ITEM_LOCATION_ROLE
 from PySide6.QtWidgets import QTreeWidgetItem
@@ -11,32 +12,18 @@ from PySide6.QtWidgets import QTreeWidgetItem
 
 class PreviewMixin:
 
-    def _find_preview_jpg(self, number: str) -> Path | None:
+    def _find_preview(self, number: str) -> Path | None:
         result = self.state.build_result
         if not result or number not in result.records:
             return None
         record = result.records[number]
-        expected_stem = Path(record.analysis_filename).stem.casefold()
-        return self._preview_by_stem.get(expected_stem)
-
-    def _virtual_covers(self, result) -> dict[str, str]:
-        """Pick a stable existing cover per column from the catalog's flat JPG folder."""
-        root = Path(self.config.analysis_dir) / "JPG"
-        covers = dict.fromkeys(result.virtual.names, "")
-        chosen = {}
-        for (_, number), name in result.virtual.moves.items():
-            if name in chosen and number >= chosen[name]:
-                continue
-            preview = self._find_preview_jpg(number)
-            if preview is not None and preview.parent == root and preview.is_file():
-                covers[name] = preview.name
-                chosen[name] = number
-        return covers
+        variants = (path for path in record.destination_files if is_layout_photo(path))
+        return min(variants, default=None, key=variant_key)
 
     def _show_preview_for_number(self, number: str) -> None:
-        preview_path = self._find_preview_jpg(number)
+        preview_path = self._find_preview(number)
         if preview_path is None or not preview_path.is_file():
-            self.preview.show_message(f"JPG для номера {number} не найден в папке анализа")
+            self.preview.show_message(f"Файл для номера {number} не найден в папке альбома")
             return
         self.preview.show_image(preview_path)
 
@@ -86,10 +73,10 @@ class PreviewMixin:
             for number, record in candidates:
                 if (
                     record.location.casefold() == "portrait"
-                    and self._find_preview_jpg(number) is not None
+                    and self._find_preview(number) is not None
                 ):
                     return number
         for number, _record in candidates:
-            if self._find_preview_jpg(number) is not None:
+            if self._find_preview(number) is not None:
                 return number
         return candidates[0][0] if candidates else None

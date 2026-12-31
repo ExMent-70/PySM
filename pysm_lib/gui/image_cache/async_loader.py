@@ -137,6 +137,8 @@ class AsyncImageLoader(QObject):
         persist: bool = False,
         disk_format: str = "PNG",
         quality: int = -1,
+        priority: int = 0,
+        cache: QtImageCache | None = None,
     ) -> int:
         """Schedule an image and return the channel-local request identifier."""
 
@@ -147,19 +149,17 @@ class AsyncImageLoader(QObject):
         self._latest_by_channel[channel] = request_id
         self._submitted += 1
 
+        cache = cache if cache is not None else self.cache
         try:
-            key = self.cache.key_for(request)
+            key = cache.key_for(request)
         except OSError as exc:
-            QTimer.singleShot(
-                0,
-                lambda: self._deliver(
-                    AsyncImageResult(channel, request_id, None, QImage(), str(exc))
-                ),
-            )
+            # Python clears the exception variable before the Qt callback runs.
+            result = AsyncImageResult(channel, request_id, None, QImage(), str(exc))
+            QTimer.singleShot(0, lambda: self._deliver(result))
             return request_id
 
         if not persist:
-            cached = self.cache.get_cached(request)
+            cached = cache.get_cached(request)
             if cached is not None:
                 _, image = cached
                 QTimer.singleShot(
@@ -170,16 +170,20 @@ class AsyncImageLoader(QObject):
                 )
                 return request_id
 
-        task_key = (key, bool(persist), disk_format.upper(), int(quality))
+        task_key = (id(cache), key, bool(persist), disk_format.upper(), int(quality))
         subscriber = (channel, request_id, key)
         pending = self._pending.get(task_key)
         if pending is not None:
+            # Promote a queued prefetch. A running task already has the pixels
+            # in flight and must never be launched a second time.
+            if priority > 0 and self.pool.tryTake(pending.runnable):
+                self.pool.start(pending.runnable, priority)
             pending.subscribers.append(subscriber)
             self._coalesced += 1
             return request_id
 
         runnable = _ImageLoadRunnable(
-            self.cache,
+            cache,
             request,
             task_key,
             request_id,
@@ -193,7 +197,7 @@ class AsyncImageLoader(QObject):
             request_id,
             [subscriber],
         )
-        self.pool.start(runnable)
+        self.pool.start(runnable, priority)
         return request_id
 
     def cancel(self, channel: Hashable) -> None:
@@ -240,6 +244,13 @@ class AsyncImageLoader(QObject):
             return
         self._pending.pop(task_key, None)
         self._completed += 1
+        if not image.isNull():
+            try:
+                current = pending.runnable.cache.key_for(pending.runnable.request)
+            except OSError:
+                current = None
+            if current != pending.subscribers[0][2]:
+                image, error = QImage(), "source changed"
         for channel, request_id, key in pending.subscribers:
             self._deliver(AsyncImageResult(channel, request_id, key, QImage(image), error))
 
@@ -257,7 +268,7 @@ class AsyncImageLoader(QObject):
     def is_idle(self) -> bool:
         """Return whether no queued, running, or undelivered task remains."""
 
-        return not self._pending and not self._detached
+        return not self._pending and not self._detached and not self._latest_by_channel
 
     @property
     def stats(self) -> AsyncImageLoaderStats:

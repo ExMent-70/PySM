@@ -8,7 +8,7 @@ import stat
 from typing import Iterable
 
 from .assignment_core import (
-    Issue, _photo_file_stem, extract_photo_numbers, normalize_exclude_dirs,
+    LAYOUT_READY_SUFFIXES, Issue, _photo_file_stem, extract_photo_numbers, normalize_exclude_dirs,
 )
 
 
@@ -73,7 +73,7 @@ def scan_destination(
                 continue
             if not _safe_path(root, path):
                 raise ValueError(f"Небезопасный путь (ссылка/junction): {path}")
-            if not path.is_file():
+            if path.suffix.casefold() not in LAYOUT_READY_SUFFIXES or not path.is_file():
                 continue
             inventory.append((path, file_version(path)))
             if len(extract_photo_numbers(_photo_file_stem(path))) > 1:

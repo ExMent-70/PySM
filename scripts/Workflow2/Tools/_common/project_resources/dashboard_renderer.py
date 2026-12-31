@@ -112,12 +112,6 @@ def render_dashboard_html(
                             is_critical=False,
                         ),
                         ResourceNode(
-                            "Портрет-Группа<br>(JSON)",
-                            analysis.matches_path,
-                            "code",
-                            is_critical=False,
-                        ),
-                        ResourceNode(
                             "Ошибки<br>идентификации<br>(JSON)",
                             analysis.errors_path,
                             "code",
@@ -128,12 +122,6 @@ def render_dashboard_html(
                         ResourceNode(
                             "Список выбранных<br>фотографий (JSON)",
                             analysis.photo_selection_path,
-                            "code",
-                            is_critical=False,
-                        ),
-                        ResourceNode(
-                            "Фотографии<br>для вёрстки (JSON)",
-                            analysis.photo_assignments_path,
                             "code",
                             is_critical=False,
                         ),
@@ -169,11 +157,14 @@ def render_dashboard_html(
         )
         psd_path = work_path / "Альбом" / "Фото"
         builder.add_header_boxed(
-            "Файлы PSD (сгруппированы по фотосессиям и сюжетам)",
+            "Фотографии и планы вёрстки по фотосессиям",
             ResourceNode("PSD", psd_path, "folder"),
         )
         builder.add_grid(
-            [ResourceNode(path.name, path, "folder") for path in snapshot.photo_subfolders],
+            [node for path in snapshot.photo_subfolders for node in (
+                ResourceNode(path.name, path, "folder"),
+                ResourceNode(f"План {path.name}", path / "photo_assignments.json", "code", is_critical=False),
+            )],
             columns=5,
         )
         templates_path = work_path / "Альбом" / "_ШАБЛОНЫ_"
