@@ -123,6 +123,12 @@ class ProcessingSessionSnapshot:
     album_session_exists: bool
     album_photo_folders: tuple[AlbumPhotoFolderSnapshot, ...] = ()
     album_root_assets: AlbumPhotoFolderSnapshot | None = None
+    capture_jpg_count: int = 0
+
+    @property
+    def source_count(self) -> int:
+        """Count originals in Capture independently of JPG thumbnails in Output."""
+        return self.raw_count + self.capture_jpg_count
 
 
 @dataclass(frozen=True)

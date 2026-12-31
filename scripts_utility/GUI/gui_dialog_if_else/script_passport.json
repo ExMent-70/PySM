@@ -2,7 +2,7 @@
   "description": "Показывает HTML-сообщение с кнопками Yes/No или Yes/No/Cancel, сохраняет выбор пользователя в Контекст Коллекции и переводит выполнение на заданный экземпляр скрипта: Yes — на instance-id-yes, No — на instance-id-no.",
   "category": "Управление потоком",
   "author": "Андрей Пугачев | t.me/pugachev_fotodeti03",
-  "version": "2.2026.12.10",
+  "version": "2.2026.12.31",
   "command_line_args_meta": {
     "html_content": {
       "type": "string_multiline",
@@ -27,7 +27,7 @@
     },
     "log-format": {
       "type": "choice",
-      "description": "Формат отчёта об условии: full — текущий подробный вывод, compact — одна строка с иконкой результата из PySM.",
+      "description": "Формат отчёта о выборе. В режиме full показаны подпись кнопки, переменная и переход, в compact — одна строка со значком и подписью кнопки.",
       "required": false,
       "default": "full",
       "choices": [

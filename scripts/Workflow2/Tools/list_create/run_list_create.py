@@ -70,7 +70,8 @@ def _pysm_icon(name: str) -> QIcon:
         return QIcon()
 
 
-def get_raw_config() -> AppConfig:
+def get_config() -> AppConfig:
+    """Загружает параметры редактора из командной строки и контекста PySM."""
     parser = argparse.ArgumentParser(
         description="Редактор списков классов для фотографа", 
         formatter_class=argparse.RawTextHelpFormatter
@@ -82,7 +83,10 @@ def get_raw_config() -> AppConfig:
         help="Форматы для автосохранения."
     )
     
-    # --- ИЗМЕНЕНИЕ: Новый параметр CLI ---
+    parser.add_argument(
+        "--title_msg", type=str, default="",
+        help="Текст, добавляемый в конец заголовка окна.",
+    )
     parser.add_argument(
         "--wf_default_info_fields", type=str, nargs='+', default=[],
         help="Список полей информации, которые добавляются автоматически (например: 'Цитата' 'ВК')."
@@ -195,7 +199,7 @@ class ClassListEditor(QMainWindow):
         self._is_loading = False
 
     def _set_class_name(self, class_name: str) -> None:
-        """Отображает название класса и текущую фотосессию в заголовке."""
+        """Собирает заголовок из названия класса, фотосессии и подписи пользователя."""
 
         self._class_name = str(class_name).strip()
         title = self.WINDOW_TITLE
@@ -205,6 +209,8 @@ class ClassListEditor(QMainWindow):
             photo_session = str(pysm_context.get("wf_photo_session", "") or "").strip()
             if photo_session:
                 title = f"{title} — Фотосессия: {photo_session}"
+        if self.config.title_msg:
+            title = f"{title} — {self.config.title_msg}"
         self.setWindowTitle(title)
 
 # --- ИЗМЕНЕННЫЙ БЛОК: run_list_create.py (Внутри класса ClassListEditor) ---
@@ -1298,7 +1304,7 @@ class ClassListEditor(QMainWindow):
 
 
 def main() -> None:
-    config = get_raw_config()
+    config = get_config()
     app = QApplication(sys.argv)
     if IS_MANAGED_RUN:
         from pysm_lib.pysm_dialog_owner import install_dialog_owner

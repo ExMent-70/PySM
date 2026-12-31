@@ -67,13 +67,13 @@ class _WorkflowBuilder:
         self,
         path: Path,
         caption: str,
-        icon_name: str,
+        icon_name: str | tuple[str, ...],
         available: bool,
         color: str | None = None,
     ) -> str:
-        """Render a compact resource icon whose path is available as a hint."""
-
-        resource_icon = _icon(icon_name, self.icon_size, color=color)
+        """Link one or more format icons to the same resource."""
+        names = (icon_name,) if isinstance(icon_name, str) else icon_name
+        resource_icon = "&nbsp;".join(_icon(name, self.icon_size, color=color) for name in names)
         tooltip = html.escape(f"{caption}: {path}", quote=True)
         if not available:
             return f'<span title="{tooltip}">{resource_icon}</span>'
@@ -90,7 +90,7 @@ class _WorkflowBuilder:
         path: Path | None = None,
         path_exists: bool | None = None,
         resource_caption: str = "Открыть ресурс",
-        resource_icon: str = "FILE",
+        resource_icon: str | tuple[str, ...] = "FILE",
         warning: bool = False,
     ) -> None:
         background = self.theme.bg_base if self._row % 2 == 0 else self.theme.bg_alt
@@ -300,29 +300,34 @@ def _render_photo_session(
         session.capture_path,
         session.capture_exists,
     )
+    source_icons = []
+    if session.capture_jpg_count:
+        source_icons.append("FILE_JPG")
+    if session.raw_count:
+        source_icons.append("FILE_RAW")
     builder.stage(
         (
-            f"RAW-файлы скопированы: {session.raw_count} шт."
-            if session.raw_count
-            else "RAW-файлы не скопированы."
+            f"Исходные файлы (JPG/RAW): JPG — {session.capture_jpg_count}, RAW — {session.raw_count}."
+            if session.source_count
+            else "Исходные файлы (JPG/RAW) не найдены."
         ),
-        session.raw_count > 0,
+        session.source_count > 0,
         path=session.capture_path,
-        path_exists=session.raw_count > 0,
-        resource_caption="Исходные RAW-файлы",
-        resource_icon="FILE_RAW",
+        path_exists=session.source_count > 0,
+        resource_caption="Исходные файлы (JPG/RAW)",
+        resource_icon=tuple(source_icons) or "FILE_IMAGE",
     )
     builder.stage(
         (
-            f"RAW-файлы сконвертированы в JPG: {session.jpg_count} шт."
+            f"Миниатюры JPG: {session.jpg_count} шт."
             if session.jpg_count
-            else "RAW-файлы не сконвертированы в JPG."
+            else "Миниатюры JPG не найдены."
         ),
         session.jpg_count > 0,
         path=session.jpg_path,
         path_exists=session.jpg_count > 0,
-        resource_caption="Файлы JPG",
-        resource_icon="FILE_IMAGE",
+        resource_caption="Миниатюры JPG",
+        resource_icon="FILE_JPG",
     )
     builder.stage(
         (
@@ -412,9 +417,9 @@ def _render_photo_session(
         resource_icon="FILE_HTML",
     )
     builder.stage(
-        "Фотографии для альбома отобраны пользователем или фотографом."
+        "Список выбранных фотографий сформирован."
         if session.photo_selection_exists
-        else "Фотографии для альбома не отобраны.",
+        else "Список выбранных фотографий не найден.",
         session.photo_selection_exists,
         path=session.photo_selection_path,
         path_exists=session.photo_selection_exists,
@@ -422,13 +427,13 @@ def _render_photo_session(
         resource_icon="FILE_CODE",
     )
     builder.stage(
-        "Список фотографий для автоматической вёрстки альбомов сформирован."
+        "План вёрстки сформирован."
         if session.photo_assignments_exists
-        else "Список фотографий для автоматической вёрстки не сформирован.",
+        else "План вёрстки не найден.",
         session.photo_assignments_exists,
         path=session.photo_assignments_path,
         path_exists=session.photo_assignments_exists,
-        resource_caption="Фотографии для вёрстки",
+        resource_caption="План вёрстки",
         resource_icon="FILE_CODE",
     )
     builder.album_table(session)

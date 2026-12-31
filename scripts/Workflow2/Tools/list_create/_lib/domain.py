@@ -209,6 +209,7 @@ class AppConfig:
     wf_dest_dir: Optional[str] = None
     wf_autosave_formats: List[str] = field(default_factory=lambda: DEFAULT_AUTOSAVE_FORMATS)   
     wf_default_info_fields: List[str] = field(default_factory=list)
+    title_msg: str = ""
 
     @classmethod
     def from_args(cls, args_namespace: Any) -> 'AppConfig':
@@ -216,5 +217,6 @@ class AppConfig:
         return cls(
             wf_dest_dir=getattr(args_namespace, 'wf_dest_dir', None),
             wf_autosave_formats=getattr(args_namespace, 'wf_autosave_formats', DEFAULT_AUTOSAVE_FORMATS),
-            wf_default_info_fields=getattr(args_namespace, 'wf_default_info_fields', [])
+            wf_default_info_fields=getattr(args_namespace, 'wf_default_info_fields', []),
+            title_msg=(getattr(args_namespace, 'title_msg', '') or '').strip(),
         )

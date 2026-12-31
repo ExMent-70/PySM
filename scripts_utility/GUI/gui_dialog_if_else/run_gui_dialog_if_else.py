@@ -243,11 +243,22 @@ def save_dialog_choice(config: Namespace, result: str) -> None:
     )
 
 
+def choice_label(config: Namespace, result: str) -> str:
+    """Return the displayed button label without changing the routing value."""
+    labels = {
+        "yes": config.dlg_msg_text_ok or "Yes",
+        "no": config.dlg_msg_text_no or "No",
+        "cancel": config.dlg_msg_text_cancel or "Cancel",
+    }
+    return labels.get(result, "Окно закрыто без выбора")
+
+
 def log_dialog_choice(config: Namespace, result: str) -> None:
     """Report the saved choice without interpreting user-controlled HTML."""
     safe_result = html.escape(result.upper())
     safe_var_name = html.escape(config.dlg_msg_var)
-    logger.info("<b>Выбор пользователя сохранён:</b>")
+    safe_label = html.escape(choice_label(config, result))
+    logger.info("<b>ВЫБОР ПОЛЬЗОВАТЕЛЯ [<i>%s</i>]</b>", safe_label)
     logger.info(format_success(safe_var_name, safe_result))
 
 
@@ -270,18 +281,17 @@ def log_selected_branch(branch_name: str, target_id: str) -> None:
     logger.info("Следующий instance_id: <i>%s</i>", html.escape(target_id))
 
 
-def log_compact_condition(result: str) -> None:
+def log_compact_condition(config: Namespace, result: str) -> None:
     """Report the selected dialog value in one line with a PySM status icon."""
-    safe_result = html.escape(result).upper()
-    if result == "yes":
-        logger.info("%s <b>ВЫБОР ПОЛЬЗОВАТЕЛЯ [<i>%s</i>]</b>", icon_ok, safe_result)
-    elif result == "no":
-        logger.info("%s <b>ВЫБОР ПОЛЬЗОВАТЕЛЯ [<i>%s</i>]</b>", icon_error, safe_result)
+    safe_label = html.escape(choice_label(config, result))
+    if result in ("yes", "no"):
+        icon = icon_ok if result == "yes" else icon_error
+        logger.info("%s <b>ВЫБОР ПОЛЬЗОВАТЕЛЯ [<i>%s</i>]</b>", icon, safe_label)
     else:
         logger.warning(
             "%s <b>ВЫБОР ПОЛЬЗОВАТЕЛЯ [<i>%s</i>] — переход не назначен</b>",
             icon_warning,
-            safe_result,
+            safe_label,
         )
 
 
@@ -351,7 +361,7 @@ def main() -> int:
                 config.html_output in CONSOLE_OUTPUT_MODES
                 and config.log_format == LOG_FORMAT_COMPACT
             ):
-                log_compact_condition(result)
+                log_compact_condition(config, result)
             return 1
 
         branch_name, target_id = selected_branch
@@ -359,7 +369,7 @@ def main() -> int:
 
         if config.html_output in CONSOLE_OUTPUT_MODES:
             if config.log_format == LOG_FORMAT_COMPACT:
-                log_compact_condition(result)
+                log_compact_condition(config, result)
             else:
                 log_selected_branch(branch_name, target_id)
 

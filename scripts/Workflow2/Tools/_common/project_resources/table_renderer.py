@@ -11,7 +11,7 @@ from .models import (
     ProjectReportOptions,
     ProjectResourceSnapshot,
 )
-from .scanner import RAW_SUFFIXES
+from .scanner import SOURCE_SUFFIXES
 from .summary_renderer import render_project_summary_html
 from .workflow_renderer import (
     _WorkflowBuilder,
@@ -22,27 +22,28 @@ from .workflow_renderer import (
 )
 
 # These positions follow the shared workflow renderer's stage order.
+_SOURCE_STAGE = 0
 _JPG_STAGE = 1
 _LOCATION_STAGE = 5
 
 
 _LABELS = (
-    "RAW-файлы", "Конвертация в JPG", "Маски объектов",
+    "Исходные файлы (JPG/RAW)", "Миниатюры JPG", "Маски объектов",
     "Техническая кластеризация", "Кластеризация портретов",
     "Кластеризация по локациям", "Идентификация лиц",
     "Контроль ошибок идентификации", "XMP для RAW-конвертера",
-    "HTML-отчёт о кластеризации", "Отбор фотографий",
-    "Список фотографий для вёрстки", "Фотографии для альбома",
+    "HTML-отчёт о кластеризации", "Список выбранных фотографий",
+    "План вёрстки", "Фотографии для альбома",
 )
 
 
 def _session_date(path: Path) -> date | None:
-    """Estimate session date from the Capture folder and its direct RAW files."""
+    """Estimate session date from the Capture folder and its direct JPG and RAW files."""
     try:
         dates = [path.stat().st_ctime]
         for item in path.iterdir():
             try:
-                if item.is_file() and item.suffix.casefold() in RAW_SUFFIXES:
+                if item.is_file() and item.suffix.casefold() in SOURCE_SUFFIXES:
                     stat = item.stat()
                     dates.extend((stat.st_ctime, stat.st_mtime))
             except OSError:
@@ -72,8 +73,8 @@ class _StageCollector(_WorkflowBuilder):
             session.analysis_path / "_Embeddings" / "location_index_clustering.json"
         )
         self.counts = {
-            0: session.raw_count,
-            1: session.jpg_count,
+            _SOURCE_STAGE: session.source_count,
+            _JPG_STAGE: session.jpg_count,
             2: session.masks_count,
             8: session.xmp_count,
         }
@@ -84,7 +85,7 @@ class _StageCollector(_WorkflowBuilder):
     def stage(
         self, text: str, completed: bool, *, path: Path | None = None,
         path_exists: bool | None = None, resource_caption: str = "Открыть ресурс",
-        resource_icon: str = "FILE", warning: bool = False,
+        resource_icon: str | tuple[str, ...] = "FILE", warning: bool = False,
     ) -> None:
         """Collect one centered cell using the shared workflow's status."""
         available = completed if path_exists is None else path_exists
@@ -94,11 +95,8 @@ class _StageCollector(_WorkflowBuilder):
         )
         resource = ""
         if path is not None:
-            if len(self.cells) == _JPG_STAGE:
-                resource_icon = "FILE_JPG"
             resource = self.resource_icon_link(
-                path, resource_caption, resource_icon, available,
-                color,
+                path, resource_caption, resource_icon, available, color,
             )
         else:
             resource = _icon(

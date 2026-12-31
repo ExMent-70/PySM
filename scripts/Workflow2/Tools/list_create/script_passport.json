@@ -10,6 +10,12 @@
       "required": false,
       "default": "{wf_psd_path}/{wf_session_name}"
     },
+    "title_msg": {
+      "type": "string",
+      "description": "Дополнительный текст в конце заголовка окна редактора.",
+      "required": false,
+      "default": ""
+    },
     "wf_autosave_formats": {
       "type": "list",
       "description": "Список форматов, которые будут автоматически сохраняться вместе с основным .list файлом.",

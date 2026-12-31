@@ -49,6 +49,25 @@ class SavingTests(unittest.TestCase):
         self.window.close()
         self.app.processEvents()
 
+    def test_title_msg_is_appended_once_after_class_and_session(self):
+        with patch.object(sys, "argv", ["list_create", "--title_msg", "  Проверка списка  "]):
+            self.window.config = run.get_config()
+        with patch.object(run, "IS_MANAGED_RUN", True), patch.object(run, "pysm_context") as ctx:
+            ctx.get.return_value = "Школа"
+            for class_name in ("7А", "8Б"):
+                self.window._set_class_name(class_name)
+                self.assertEqual(
+                    self.window.windowTitle(),
+                    f"{self.window.WINDOW_TITLE}: {class_name} — Фотосессия: Школа — Проверка списка",
+                )
+
+    def test_empty_title_msg_keeps_original_title(self):
+        for args in ([], ["--title_msg", "   "]):
+            with patch.object(sys, "argv", ["list_create", *args]):
+                self.window.config = run.get_config()
+            self.window._set_class_name("7А")
+            self.assertEqual(self.window.windowTitle(), f"{self.window.WINDOW_TITLE}: 7А")
+
     def edit_cell(self, column):
         self.window.show()
         self.window.activateWindow()

@@ -17,6 +17,7 @@ from .models import (
 
 RAW_SUFFIXES = {".arw", ".cr2", ".cr3", ".nef", ".dng"}
 JPG_SUFFIXES = {".jpg", ".jpeg"}
+SOURCE_SUFFIXES = RAW_SUFFIXES | JPG_SUFFIXES
 MASK_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
 
 
@@ -132,10 +133,11 @@ def _count_album_assets_recursive(
     return psd_count, jpg_count, xmp_count
 
 
-def _count_capture_assets(folder: Path, warnings: list[str]) -> tuple[int, int]:
-    """Count direct RAW and XMP files in one directory pass."""
+def _count_capture_assets(folder: Path, warnings: list[str]) -> tuple[int, int, int]:
+    """Count direct RAW, JPG and XMP files in one directory pass."""
 
     raw_count = 0
+    capture_jpg_count = 0
     xmp_count = 0
     for item in _safe_children(folder, warnings):
         if not _safe_is_file(item, warnings):
@@ -143,9 +145,11 @@ def _count_capture_assets(folder: Path, warnings: list[str]) -> tuple[int, int]:
         suffix = item.suffix.casefold()
         if suffix in RAW_SUFFIXES:
             raw_count += 1
+        elif suffix in JPG_SUFFIXES:
+            capture_jpg_count += 1
         elif suffix == ".xmp":
             xmp_count += 1
-    return raw_count, xmp_count
+    return raw_count, capture_jpg_count, xmp_count
 
 
 def _cluster_flags(value: object, session_name: str) -> dict[str, bool]:
@@ -268,7 +272,7 @@ def _processing_snapshots(
         html_report_path = analysis_path / "face_clustering_report.html"
         photo_selection_path = analysis_path / "photo_selection.json"
         flags = _cluster_flags(context.cluster_run, name)
-        raw_count, xmp_count = _count_capture_assets(capture_path, warnings)
+        raw_count, capture_jpg_count, xmp_count = _count_capture_assets(capture_path, warnings)
         album_session_path = (
             context.project_path / "Альбом" / "Фото" / name
             if context.project_path is not None
@@ -284,6 +288,7 @@ def _processing_snapshots(
                 capture_exists=_safe_is_dir(capture_path, warnings),
                 analysis_path=analysis_path,
                 raw_count=raw_count,
+                capture_jpg_count=capture_jpg_count,
                 xmp_count=xmp_count,
                 jpg_path=jpg_path,
                 jpg_count=_count_files(jpg_path, JPG_SUFFIXES, warnings),

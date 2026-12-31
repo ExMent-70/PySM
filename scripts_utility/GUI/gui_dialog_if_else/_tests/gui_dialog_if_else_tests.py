@@ -122,22 +122,38 @@ class GuiDialogIfElseTests(unittest.TestCase):
         module.icon_ok = "<PYSM_OK>"
         module.icon_error = "<PYSM_ERROR>"
 
-        for result, expected_icon in (
-            ("yes", "<PYSM_OK>"),
-            ("no", "<PYSM_ERROR>"),
+        module.icon_warning = "<PYSM_WARNING>"
+        config = make_config(
+            dlg_msg_text_ok="Начать копирование и подготовку исходных файлов",
+            dlg_msg_text_no="Пропустить <шаг> & выйти",
+            dlg_msg_text_cancel="Вернуться",
+        )
+        for result, expected_icon, label in (
+            ("yes", module.icon_ok, config.dlg_msg_text_ok),
+            ("no", module.icon_error, "Пропустить &lt;шаг&gt; &amp; выйти"),
+            ("cancel", module.icon_warning, config.dlg_msg_text_cancel),
+            ("unknown", module.icon_warning, "Окно закрыто без выбора"),
         ):
             with self.subTest(result=result):
                 with self.assertLogs(module.logger, level="INFO") as captured:
-                    module.log_compact_condition(result)
+                    module.log_compact_condition(config, result)
 
                 self.assertEqual(len(captured.output), 1)
                 output = captured.output[0]
-                self.assertIn(f"{expected_icon} Выбор пользователя", output)
-                self.assertIn(f"[{result}]", output.replace("<i>", "").replace("</i>", ""))
+                self.assertIn(f"{expected_icon} <b>ВЫБОР ПОЛЬЗОВАТЕЛЯ", output)
+                self.assertIn(f"[{label}]", output.replace("<i>", "").replace("</i>", ""))
                 self.assertNotIn("равно", output)
                 self.assertNotIn("instance_id", output)
                 self.assertNotIn("YES", output)
                 self.assertNotIn("NO", output)
+
+    def test_full_log_keeps_label_case_and_escapes_markup(self):
+        module = load_script_module()
+        config = make_config(dlg_msg_text_ok="Начать <этап> & продолжить")
+        with self.assertLogs(module.logger, level="INFO") as captured:
+            module.log_dialog_choice(config, "yes")
+        self.assertIn("Начать &lt;этап&gt; &amp; продолжить", captured.output[0])
+        self.assertIn(config.dlg_msg_var, captured.output[1])
 
     def test_main_compact_mode_replaces_detailed_branch_logs(self):
         module = load_script_module()
@@ -163,12 +179,12 @@ class GuiDialogIfElseTests(unittest.TestCase):
         module.show_html_message_dialog = lambda **kwargs: "yes"
         module.save_dialog_choice = lambda *_args: None
         module.log_html_to_console = lambda *args, **kwargs: None
-        module.log_compact_condition = compact_results.append
+        module.log_compact_condition = lambda *args: compact_results.append(args)
         module.log_dialog_choice = lambda *args: detailed_choices.append(args)
         module.log_selected_branch = lambda *args: detailed_branches.append(args)
 
         self.assertEqual(module.main(), 0)
-        self.assertEqual(compact_results, ["yes"])
+        self.assertEqual(compact_results, [(config, "yes")])
         self.assertEqual(detailed_choices, [])
         self.assertEqual(detailed_branches, [])
 
@@ -193,7 +209,7 @@ class GuiDialogIfElseTests(unittest.TestCase):
         module.show_html_message_dialog = lambda **kwargs: "yes"
         module.save_dialog_choice = lambda *_args: None
         module.log_html_to_console = lambda *args, **kwargs: None
-        module.log_compact_condition = compact_results.append
+        module.log_compact_condition = lambda *args: compact_results.append(args)
         module.log_dialog_choice = lambda *args: detailed_choices.append(args)
         module.log_selected_branch = lambda *args: detailed_branches.append(args)
 
